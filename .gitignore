@@ -1,0 +1,4 @@
+# App compilée (se reconstruit avec : zsh app/build.sh)
+FLAC to Apple.app/
+.DS_Store
+__pycache__/
