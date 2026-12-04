@@ -1,4 +1,4 @@
-// FLAC to Apple — petite app macOS (SwiftUI)
+// FLAC to AppleMusic — petite app macOS (SwiftUI)
 // Glisser un dossier d'album (ou le choisir) : l'app lance flac_to_apple.py
 // (embarqué dans l'app) et affiche la progression.
 
@@ -10,13 +10,18 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class Moteur: ObservableObject {
-    enum Etat { case attente, enCours, termine }
+    enum Etat { case attente, enCours }
+
+    /// Résultat du dernier lancement, affiché en badge sur l'écran de départ.
+    struct Resultat: Equatable { let ok: Bool; let message: String; let id = UUID() }
 
     @Published var etat: Etat = .attente
     @Published var journal = ""
     @Published var albumEnCours = ""
     @Published var titreEnCours = ""
     @Published var progressionAlbums = (0, 0)   // (n, total)
+    @Published var progressionTitres = (0, 0)   // (n, total) dans l'album en cours
+    @Published var resultat: Resultat?
     @Published var reussis = 0
     @Published var echecs = 0
     @Published var ignores = 0
@@ -25,16 +30,26 @@ final class Moteur: ObservableObject {
     private var process: Process?
     private var reste = ""   // bout de ligne pas encore terminé
 
+    /// Avancement global de 0 à 1 : albums finis + part de l'album en cours.
+    var avancement: Double {
+        let (a, totalA) = progressionAlbums
+        guard totalA > 0 else { return 0 }
+        let (t, totalT) = progressionTitres
+        let partAlbum = totalT > 0 ? Double(t) / Double(totalT) : 0
+        return min(1, (Double(max(a - 1, 0)) + partAlbum) / Double(totalA))
+    }
+
     func lancer(_ url: URL) {
         guard etat != .enCours else { return }
         guard let script = Bundle.main.path(forResource: "flac_to_apple", ofType: "py") else {
-            journal = "Script introuvable dans l'app."
-            etat = .termine; return
+            resultat = Resultat(ok: false, message: "Script introuvable dans l'app.")
+            return
         }
         dossier = url
         journal = ""; reste = ""
         albumEnCours = ""; titreEnCours = ""
-        progressionAlbums = (0, 0)
+        progressionAlbums = (0, 0); progressionTitres = (0, 0)
+        resultat = nil
         reussis = 0; echecs = 0; ignores = 0
         etat = .enCours
 
@@ -60,33 +75,72 @@ final class Moteur: ObservableObject {
             Task { @MainActor in self?.recevoir(texte) }
         }
         p.terminationHandler = { [weak self] _ in
-            pipe.fileHandleForReading.readabilityHandler = nil
-            let fin = pipe.fileHandleForReading.readDataToEndOfFile()
-            Task { @MainActor in
-                if let t = String(data: fin, encoding: .utf8), !t.isEmpty { self?.recevoir(t) }
-                self?.recevoir("\n")
-                self?.process = nil
-                withAnimation(.spring(response: 0.45, dampingFraction: 0.8)) {
-                    self?.etat = .termine
-                }
-            }
+            // Pas de readDataToEndOfFile ici : il attend que plus personne ne tienne le tube
+            // ouvert, et peut bloquer pour toujours la fenêtre sur « Conversion en cours ».
+            // On laisse le lecteur ci-dessus livrer les dernières lignes, puis on termine.
+            Task { @MainActor in self?.finir(apres: 0.4) }
         }
         do {
             try p.run()
             process = p
+            surveiller(p)
         } catch {
-            journal = "Impossible de lancer Python : \(error.localizedDescription)"
-            etat = .termine
+            etat = .attente
+            resultat = Resultat(ok: false, message: "Impossible de lancer Python : \(error.localizedDescription)")
+        }
+    }
+
+    /// Filet de sécurité : si macOS ne signale pas la fin du script, on la voit quand même.
+    private func surveiller(_ p: Process) {
+        Task { @MainActor [weak self] in
+            while let self, self.etat == .enCours, self.process === p {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if !p.isRunning { self.finir(apres: 0.4); return }
+            }
+        }
+    }
+
+    /// Fin du script : on laisse arriver les dernières lignes, puis retour à l'écran de départ
+    /// avec le résultat en badge. Sans effet si c'est déjà fait.
+    private func finir(apres delai: Double) {
+        guard etat == .enCours, process != nil else { return }
+        let p = process
+        process = nil
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(delai * 1_000_000_000))
+            (p?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+            recevoir("\n")
+            // Le code de sortie fait foi : 0 = tout est passé, 130 = arrêté, sinon échec.
+            let code = (p?.isRunning == false) ? p?.terminationStatus : nil
+            let ok = (code == 0 || code == nil) && echecs == 0 && reussis > 0
+            let message: String
+            if code == 130 {
+                message = "Conversion arrêtée"
+            } else if ok {
+                message = reussis > 1 ? "\(reussis) albums ajoutés à Musique" : "C'est ajouté à Musique"
+            } else if reussis == 0 && echecs == 0 && code != 0 && code != nil && code != 1 {
+                message = "La conversion a échoué"
+            } else if reussis == 0 && echecs == 0 {
+                message = "Aucun album converti"
+            } else {
+                message = echecs > 1 ? "\(echecs) albums en échec" : "1 album en échec"
+            }
+            let r = Resultat(ok: ok, message: message)
+            withAnimation(.spring(response: 0.45, dampingFraction: 0.8)) {
+                resultat = r
+                etat = .attente
+            }
+            // Le badge disparaît au bout de 5 s (sauf si un autre album a été lancé entre-temps).
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            if resultat == r {
+                withAnimation(.easeInOut(duration: 0.4)) { resultat = nil }
+            }
         }
     }
 
     /// Arrêt propre : SIGINT, pour que le script supprime son dossier temporaire.
     func arreter() { process?.interrupt() }
 
-    func recommencer() {
-        withAnimation(.easeInOut(duration: 0.35)) { etat = .attente }
-        journal = ""; dossier = nil
-    }
 
     private func recevoir(_ texte: String) {
         journal += texte
@@ -104,9 +158,14 @@ final class Moteur: ObservableObject {
             if parts.count == 2 { progressionAlbums = (parts[0], parts[1]) }
             albumEnCours = String(ligne[deux.upperBound...])
             titreEnCours = ""
-        } else if ligne.hasPrefix("["), let deux = ligne.range(of: " : ") {
+            progressionTitres = (0, 0)
+        } else if ligne.hasPrefix("["), let fin = ligne.firstIndex(of: "]"), let deux = ligne.range(of: " : ") {
+            // « [3/9] Conversion : titre » : le titre 3 commence, donc 2 sont finis
+            let parts = ligne[ligne.index(after: ligne.startIndex)..<fin].split(separator: "/").compactMap { Int($0) }
+            if parts.count == 2 { progressionTitres = (parts[0] - 1, parts[1]) }
             titreEnCours = String(ligne[deux.upperBound...])
         } else if ligne.hasPrefix("Attente de l'import") {
+            progressionTitres = (progressionTitres.1, progressionTitres.1)
             titreEnCours = "Import dans Musique…"
         } else if let n = nombre(ligne, apres: "Albums réussis") {
             reussis = n
@@ -135,7 +194,6 @@ struct ContentView: View {
                 switch moteur.etat {
                 case .attente: zoneDepot.transition(.opacity)
                 case .enCours: vueProgression.transition(.opacity)
-                case .termine: VueFin().transition(.opacity)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -180,6 +238,11 @@ struct ContentView: View {
             Button("Choisir un dossier…", action: choisir)
                 .controlSize(.large)
                 .keyboardShortcut("o")
+
+            if let r = moteur.resultat {
+                BadgeResultat(resultat: r)
+                    .transition(.scale(scale: 0.85).combined(with: .opacity))
+            }
         }
     }
 
@@ -188,7 +251,8 @@ struct ContentView: View {
             Text("Conversion en cours…")
                 .font(.system(size: 22, weight: .semibold))
             let (n, total) = moteur.progressionAlbums
-            ProgressView(value: Double(max(n - 1, 0)), total: Double(max(total, 1)))
+            ProgressView(value: moteur.avancement)
+                .animation(.easeOut(duration: 0.3), value: moteur.avancement)
             VStack(alignment: .leading, spacing: 6) {
                 Text(total > 0 ? "Album \(n) sur \(total)" : "Préparation…")
                     .font(.caption).foregroundStyle(.secondary)
@@ -229,52 +293,30 @@ struct ContentView: View {
     }
 }
 
-// MARK: - Animation de fin, puis retour à « Glissez un album ici »
+// MARK: - Badge de fin, sur l'écran de départ
 
-struct VueFin: View {
-    @EnvironmentObject var moteur: Moteur
-    @State private var cercle: CGFloat = 0
+struct BadgeResultat: View {
+    let resultat: Moteur.Resultat
     @State private var coche = false
-    @State private var texte = false
 
-    private var ok: Bool { moteur.echecs == 0 && moteur.reussis > 0 }
-    private var couleur: Color { ok ? .green : .orange }
-    private var message: String {
-        if ok { return moteur.reussis > 1 ? "\(moteur.reussis) albums ajoutés à Musique" : "Ajouté à Musique" }
-        if moteur.reussis == 0 && moteur.echecs == 0 { return "Aucun album converti" }
-        return moteur.echecs > 1 ? "\(moteur.echecs) albums en échec" : "1 album en échec"
-    }
+    private var couleur: Color { resultat.ok ? .green : .orange }
 
     var body: some View {
-        VStack(spacing: 22) {
-            ZStack {
-                // anneau qui se dessine
-                Circle()
-                    .trim(from: 0, to: cercle)
-                    .stroke(couleur, style: StrokeStyle(lineWidth: 5, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                    .frame(width: 96, height: 96)
-                // coche (ou alerte) qui apparaît avec un rebond
-                Image(systemName: ok ? "checkmark" : "exclamationmark")
-                    .font(.system(size: 42, weight: .bold))
-                    .foregroundStyle(couleur)
-                    .scaleEffect(coche ? 1 : 0.3)
-                    .opacity(coche ? 1 : 0)
-            }
-            Text(message)
+        HStack(spacing: 10) {
+            Image(systemName: resultat.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .font(.system(size: 20, weight: .semibold))
-                .opacity(texte ? 1 : 0)
-                .offset(y: texte ? 0 : 8)
+                .foregroundStyle(couleur)
+                .scaleEffect(coche ? 1 : 0.3)
+                .opacity(coche ? 1 : 0)
+            Text(resultat.message)
+                .font(.system(size: 14, weight: .semibold))
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(couleur.opacity(0.12), in: Capsule())
+        .overlay(Capsule().strokeBorder(couleur.opacity(0.35), lineWidth: 1))
         .onAppear {
-            withAnimation(.easeOut(duration: 0.5)) { cercle = 1 }
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.55).delay(0.35)) { coche = true }
-            withAnimation(.easeOut(duration: 0.3).delay(0.5)) { texte = true }
-        }
-        .task {
-            // un échec reste un peu plus longtemps à l'écran
-            try? await Task.sleep(for: .seconds(ok ? 1.8 : 3.5))
-            moteur.recommencer()
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.55).delay(0.15)) { coche = true }
         }
     }
 }
@@ -303,7 +345,7 @@ struct FLACtoAppleApp: App {
     @StateObject private var moteur = Moteur()
 
     var body: some Scene {
-        Window("FLAC to Apple", id: "principal") {
+        Window("FLAC to AppleMusic", id: "principal") {
             ContentView()
                 .environmentObject(moteur)
                 .onAppear { delegue.moteur = moteur }

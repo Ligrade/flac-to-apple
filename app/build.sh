@@ -1,10 +1,10 @@
 #!/bin/zsh
-# Construit « FLAC to Apple.app » à la racine du projet.
+# Construit « FLAC to AppleMusic.app » à la racine du projet.
 # Utilisation : zsh app/build.sh
 set -e
 ICI="${0:A:h}"
 RACINE="${ICI:h}"
-APP="$RACINE/FLAC to Apple.app"
+APP="$RACINE/FLAC to AppleMusic.app"
 TMP="$(mktemp -d -t flac-to-apple-build)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -13,7 +13,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 # 1. Compilation
 swiftc -O -swift-version 5 -parse-as-library "$ICI/FLACtoApple.swift" \
-    -o "$APP/Contents/MacOS/FLAC to Apple"
+    -o "$APP/Contents/MacOS/FLAC to AppleMusic"
 
 # 2. Script Python embarqué (copié à chaque build)
 cp "$RACINE/flac_to_apple.py" "$APP/Contents/Resources/"
@@ -33,14 +33,14 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>FLAC to Apple</string>
-  <key>CFBundleDisplayName</key><string>FLAC to Apple</string>
+  <key>CFBundleName</key><string>FLAC to AppleMusic</string>
+  <key>CFBundleDisplayName</key><string>FLAC to AppleMusic</string>
   <key>CFBundleIdentifier</key><string>fr.dynamicpage.flac-to-apple</string>
-  <key>CFBundleExecutable</key><string>FLAC to Apple</string>
+  <key>CFBundleExecutable</key><string>FLAC to AppleMusic</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.2</string>
-  <key>CFBundleVersion</key><string>0.2</string>
+  <key>CFBundleShortVersionString</key><string>0.2.1</string>
+  <key>CFBundleVersion</key><string>0.2.1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>CFBundleDocumentTypes</key>
@@ -58,3 +58,8 @@ PLIST
 # 5. Signature locale (ad hoc)
 codesign --force --deep --sign - "$APP"
 echo "OK : $APP"
+
+# 6. Installation dans /Applications (remplace la version déjà installée)
+rm -rf "/Applications/FLAC to AppleMusic.app"
+ditto "$APP" "/Applications/FLAC to AppleMusic.app"
+echo "Installée : /Applications/FLAC to AppleMusic.app"

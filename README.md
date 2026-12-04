@@ -1,17 +1,17 @@
-<p align="center"><img src="docs/icone.png" width="128" alt="Icône FLAC to Apple"></p>
+<p align="center"><img src="docs/icone.png" width="128" alt="Icône FLAC to AppleMusic"></p>
 
-<h1 align="center">FLAC to Apple</h1>
+<h1 align="center">FLAC to AppleMusic</h1>
 
 <p align="center">
   Glissez un album FLAC. Il arrive dans l'app Musique, en ALAC, sans perte.<br>
-  <sub>macOS · Python 3 · FFmpeg · v0.2</sub>
+  <sub>macOS · Python 3 · FFmpeg · v0.2.1</sub>
 </p>
 
 ---
 
 ## Pourquoi
 
-L'app Musique d'Apple ne lit pas le FLAC. Elle lit l'**ALAC** (Apple Lossless), qui offre la même qualité, sans perte. FLAC to Apple fait la conversion et l'import en une seule étape, en gardant les tags et les pochettes.
+L'app Musique d'Apple ne lit pas le FLAC. Elle lit l'**ALAC** (Apple Lossless), qui offre la même qualité, sans perte. FLAC to AppleMusic fait la conversion et l'import en une seule étape, en gardant les tags et les pochettes.
 
 ## Fonctionnalités
 
@@ -43,13 +43,13 @@ L'app Musique d'Apple ne lit pas le FLAC. Elle lit l'**ALAC** (Apple Lossless), 
    cd flac-to-apple && zsh app/build.sh
    ```
 
-   **FLAC to Apple.app** apparaît dans le dossier. Glissez-la dans Applications ou dans le Dock.
+   **FLAC to AppleMusic.app** est installée dans /Applications (et remplacée à chaque construction). Glissez-la dans le Dock si vous voulez.
 
 ## Utilisation
 
 ### Avec l'app
 
-Ouvrez **FLAC to Apple**, puis au choix :
+Ouvrez **FLAC to AppleMusic**, puis au choix :
 
 - glissez un dossier d'album dans la fenêtre ;
 - déposez-le sur l'icône de l'app dans le Dock ;
@@ -70,6 +70,7 @@ python3 flac_to_apple.py "/chemin/vers/dossier_d_albums" --dry-run
 | `--dest DOSSIER` | envoie dans un autre dossier que celui de Musique |
 | `--no-wait` | n'attend pas l'import par Musique |
 | `--timeout N` | attente maximale de l'import par album, en secondes (600 par défaut) |
+| `--pochettes-seules` | envoie seulement les pochettes en ligne (albums déjà importés), sans convertir ni importer |
 
 Pour taper simplement `flac-to-apple "/chemin/vers/album"`, ajoutez cet alias dans `~/.zshrc` :
 
@@ -77,11 +78,26 @@ Pour taper simplement `flac-to-apple "/chemin/vers/album"`, ajoutez cet alias da
 alias flac-to-apple='python3 "/chemin/vers/flac-to-apple/flac_to_apple.py"'
 ```
 
+## Pochettes dans Discord (MusicRPC)
+
+Discord n'affiche une pochette que depuis une adresse web publique. Pour les albums absents d'Apple Music, l'outil envoie la pochette de chaque album importé à un petit Worker Cloudflare (dossier [`worker/`](worker/)). [MusicRPC](https://github.com/Ligrade/AppleMusicRPC) la retrouve ensuite à partir de l'artiste et de l'album.
+
+1. Déployez le Worker : créez un espace KV (`npx wrangler kv namespace create pochettes-musique`), remplacez l'id de `worker/wrangler.jsonc` par le vôtre, puis `npx wrangler deploy` et `npx wrangler secret put CLE_ENVOI` (une clé longue et aléatoire).
+2. Créez `~/.config/flac-to-apple/pochettes.json` (hors du dépôt) :
+
+   ```json
+   { "url": "https://pochettes-musique.<votre-sous-domaine>.workers.dev", "cle": "<CLE_ENVOI>" }
+   ```
+
+3. Dans MusicRPC : `defaults write io.github.ligrade.AppleMusicRPC CoversURL https://pochettes-musique.<votre-sous-domaine>.workers.dev`
+
+Sans ce fichier, rien n'est envoyé. Pour un album déjà importé : `python3 flac_to_apple.py --pochettes-seules "/chemin/vers/album"`.
+
 ## Bon à savoir
 
 - **Album ou bibliothèque ?** Un dossier qui contient directement des titres est un album (sous-dossiers `CD1`, `CD2`… compris). Sinon, chacun de ses sous-dossiers est traité comme un album.
 - **Autres formats** : `.wav`, `.ogg`, `.ape`… sont ignorés et listés dans le résumé.
-- **Fichiers en plus** : Musique n'importe pas les images, PDF ou livrets. Il les range dans le sous-dossier « Not Added » du dossier d'ajout automatique.
+- **Fichiers en plus** : Musique n'importe pas les images, PDF ou livrets. L'outil ne les lui envoie donc pas (ils resteraient dans « Not Added »). Avec `--dest`, ils sont copiés avec l'album.
 - **Musique doit être ouverte** pour importer. L'outil la lance en arrière-plan si besoin.
 
 ## Structure
@@ -89,6 +105,6 @@ alias flac-to-apple='python3 "/chemin/vers/flac-to-apple/flac_to_apple.py"'
 ```
 flac_to_apple.py      outil en ligne de commande (le moteur)
 app/FLACtoApple.swift app macOS SwiftUI, qui lance le moteur
-app/build.sh          construit FLAC to Apple.app
+app/build.sh          construit FLAC to AppleMusic.app
 app/icone.swift       dessine l'icône
 ```

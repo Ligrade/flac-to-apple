@@ -1,0 +1,9 @@
+{
+  "name": "pochettes-musique",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "kv_namespaces": [
+    { "binding": "POCHETTES", "id": "0abe2e48c8174075be0ab05445b0141b" }
+  ]
+}

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-FLAC to Apple
-=============
+FLAC to AppleMusic
+==================
 Convertit des albums FLAC en ALAC (.m4a) et les envoie dans l'app Musique
 d'Apple via le dossier « Ajouter automatiquement à Musique ».
 
@@ -17,15 +17,19 @@ Utilisation :
 
 import argparse
 import glob
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
+import urllib.request
 
-NOM_OUTIL = "FLAC to Apple"
-VERSION = "0.2"
+NOM_OUTIL = "FLAC to AppleMusic"
+VERSION = "0.2.1"
 
 # Extensions reconnues
 EXT_FLAC = {".flac"}
@@ -36,6 +40,9 @@ EXT_AUDIO_IGNORE = {".wav", ".aiff", ".aif", ".ogg", ".opus", ".ape", ".wv",
 EXT_IMAGE = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}
 # Noms de pochette séparée, par ordre de préférence
 NOMS_POCHETTE = ["cover", "folder", "front", "album", "albumart", "artwork"]
+
+# Pochettes en ligne (pour MusicRPC) : {"url": "...", "cle": "..."}, hors du dépôt
+CONFIG_POCHETTES = os.path.expanduser("~/.config/flac-to-apple/pochettes.json")
 
 # Dossier d'ajout automatique de Musique (le nom réel varie selon les Mac :
 # « Media » ou « Media.localized », d'où le motif glob)
@@ -179,7 +186,35 @@ def a_pochette_integree(fichier):
     return res.returncode == 0 and res.stdout.strip() != ""
 
 
-def convertir_flac(source, destination, pochette_dossier):
+def genres_album(album, inv):
+    """Genres du premier titre de l'album : « Gothic Rock;Deathrock » → ['Gothic Rock', 'Deathrock']."""
+    for rel in inv["flac"]:
+        brut = tags(os.path.join(album, rel)).get("genre", "")
+        genres = [g.strip() for g in re.split(r"[;,|]", brut) if g.strip()]
+        return list(dict.fromkeys(genres))
+    return []
+
+
+def choisir_genre(nom_album, genres):
+    """
+    Plusieurs genres : une fenêtre propose d'en garder un (le premier par
+    défaut). Renvoie le genre choisi, ou None pour garder les tags tels quels.
+    """
+    if len(genres) < 2:
+        return None
+    liste = ", ".join('"{}"'.format(g.replace("\\", "").replace('"', "")) for g in genres)
+    nom = nom_album.replace("\\", "").replace('"', "")
+    script = ('choose from list {{{}}} with title "Genre" with prompt '
+              '"Genre à garder pour « {} » :" default items {{"{}"}} '
+              'OK button name "Garder" cancel button name "Tous"'
+              ).format(liste, nom, genres[0].replace("\\", "").replace('"', ""))
+    res = subprocess.run(["osascript", "-e", script], stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, text=True)
+    choix = res.stdout.strip()
+    return None if not choix or choix == "false" else choix
+
+
+def convertir_flac(source, destination, pochette_dossier, genre=None):
     """
     Convertit un FLAC en ALAC (.m4a) en gardant les métadonnées et la
     pochette. Lève RuntimeError en cas d'échec.
@@ -203,8 +238,10 @@ def convertir_flac(source, destination, pochette_dossier):
     if "-c:v" in cmd:
         cmd += ["-disposition:v:0", "attached_pic"]  # l'image = pochette
     cmd += ["-c:a", "alac",                   # encodage sans perte Apple
-            "-map_metadata", "0",             # tags du FLAC (titre, artiste...)
-            "-f", "ipod", destination]
+            "-map_metadata", "0"]             # tags du FLAC (titre, artiste...)
+    if genre:
+        cmd += ["-metadata", "genre=" + genre]  # un seul genre, choisi
+    cmd += ["-f", "ipod", destination]
 
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          text=True)
@@ -212,7 +249,7 @@ def convertir_flac(source, destination, pochette_dossier):
         raise RuntimeError(res.stderr.strip() or "ffmpeg a échoué")
 
 
-def traiter_album(album, inv, dossier_travail):
+def traiter_album(album, inv, dossier_travail, genre=None, copier_extras=True):
     """
     Copie la structure de l'album dans dossier_travail, convertit les FLAC,
     copie MP3 et extras. Lève RuntimeError au premier titre en échec.
@@ -227,7 +264,7 @@ def traiter_album(album, inv, dossier_travail):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         info("    [{}/{}] Conversion : {}".format(n, total, rel))
         try:
-            convertir_flac(src, dst, trouver_pochette(os.path.dirname(src)))
+            convertir_flac(src, dst, trouver_pochette(os.path.dirname(src)), genre)
         except RuntimeError as e:
             raise RuntimeError("« {} » : {}".format(rel, e))
 
@@ -238,6 +275,8 @@ def traiter_album(album, inv, dossier_travail):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copy2(os.path.join(album, rel), dst)
 
+    if not copier_extras:
+        return
     for rel in inv["extras"]:
         dst = os.path.join(dossier_travail, rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -245,6 +284,113 @@ def traiter_album(album, inv, dossier_travail):
     if inv["extras"]:
         info("    + {} fichier(s) en plus copié(s) (pochette, livret...)"
              .format(len(inv["extras"])))
+
+
+# ---------------------------------------------------------------------------
+# Pochettes en ligne (pour MusicRPC et Discord)
+# ---------------------------------------------------------------------------
+
+def config_pochettes():
+    """Lit l'adresse du Worker et la clé d'envoi. None si non configuré."""
+    try:
+        with open(CONFIG_POCHETTES, encoding="utf-8") as f:
+            conf = json.load(f)
+        if str(conf.get("url", "")).startswith("https://") and conf.get("cle"):
+            return conf
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def normaliser(texte):
+    return unicodedata.normalize("NFC", texte).strip().lower()
+
+
+def cle_pochette(artiste_album, album):
+    """
+    Empreinte FNV-1a 64 bits de « artiste de l'album \n album », en hexa.
+    Doit rester identique au calcul de MusicRPC (Swift).
+    """
+    h = 0xcbf29ce484222325
+    for octet in (normaliser(artiste_album) + "\n" + normaliser(album)).encode("utf-8"):
+        h = ((h ^ octet) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return "{:016x}".format(h)
+
+
+def tags(fichier):
+    """Tags d'un fichier audio, clés en minuscules (FLAC : ARTIST, M4A : artist)."""
+    res = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format_tags", "-of", "json", fichier],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        bruts = json.loads(res.stdout)["format"]["tags"]
+    except (ValueError, KeyError):
+        return {}
+    return {k.lower(): v for k, v in bruts.items()}
+
+
+def cles_fichier(fichier):
+    """
+    Clés de pochette d'un titre : artiste de l'album (sinon artiste), et
+    aussi l'artiste du titre s'il diffère (compilations, featurings), au cas
+    où Musique ne donne pas l'artiste de l'album à MusicRPC.
+    """
+    t = tags(fichier)
+    album = t.get("album", "")
+    if not album.strip():
+        return []
+    artiste = t.get("artist", "")
+    artiste_album = t.get("album_artist") or t.get("albumartist") or artiste
+    return list(dict.fromkeys(cle_pochette(a, album) for a in (artiste_album, artiste)))
+
+
+def jpeg_pochette(fichier, pochette_dossier=None):
+    """Pochette du fichier (ou du dossier), en JPEG de 512 px max. None si aucune."""
+    source = fichier if a_pochette_integree(fichier) else pochette_dossier
+    if not source:
+        return None
+    res = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-i", source, "-map", "0:v:0",
+         "-frames:v", "1", "-vf", "scale='min(512,iw)':-2", "-q:v", "3",
+         "-f", "mjpeg", "pipe:1"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return res.stdout if res.returncode == 0 and res.stdout[:3] == b"\xff\xd8\xff" else None
+
+
+def envoyer_pochettes(fichiers, conf):
+    """
+    Envoie une pochette par album (clé distincte) au Worker. Une erreur ici
+    n'est qu'un avertissement : l'album reste importé. `fichiers` : liste de
+    (titre, pochette_du_dossier_ou_None).
+    """
+    vues, envoyees = set(), 0
+    for fichier, pochette_dossier in fichiers:
+        cles = [c for c in cles_fichier(fichier) if c not in vues]
+        if not cles:
+            continue
+        vues.update(cles)
+        image = jpeg_pochette(fichier, pochette_dossier)
+        if not image:
+            continue
+        for cle in cles:
+            if envoyer_pochette(cle, image, conf):
+                envoyees += 1
+    if envoyees:
+        info("    ✓ pochette en ligne pour Discord")
+
+
+def envoyer_pochette(cle, image, conf):
+    """Envoie une pochette JPEG au Worker. Renvoie True si c'est fait."""
+    req = urllib.request.Request(
+        "{}/{}.jpg".format(conf["url"].rstrip("/"), cle), data=image, method="PUT",
+        headers={"Authorization": "Bearer " + conf["cle"], "Content-Type": "image/jpeg",
+                 "User-Agent": "FLAC-to-AppleMusic/" + VERSION})
+    try:
+        urllib.request.urlopen(req, timeout=20).close()
+        return True
+    except Exception as e:
+        info("    ⚠ pochette non envoyée ({})".format(e))
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -305,6 +451,15 @@ def attendre_import(dossier_album, dossier_ajout, delai):
 # Programme principal
 # ---------------------------------------------------------------------------
 
+def choisir_dossier():
+    """Ouvre la fenêtre « Choisir un dossier » de macOS. None si annulé."""
+    res = subprocess.run(
+        ["osascript", "-e", 'POSIX path of (choose folder with prompt '
+         '"Choisissez un album, ou un dossier qui contient plusieurs albums")'],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    return res.stdout.strip() or None
+
+
 def analyser_arguments():
     p = argparse.ArgumentParser(
         prog="flac-to-apple",
@@ -312,8 +467,9 @@ def analyser_arguments():
                     "ajoute à l'app Musique d'Apple. Les fichiers d'origine "
                     "ne sont jamais modifiés.".format(NOM_OUTIL),
         epilog="Exemple : flac-to-apple \"/Volumes/Disque/Musique/Mon album\"")
-    p.add_argument("chemin", help="dossier d'un album, ou dossier contenant "
-                                  "plusieurs albums")
+    p.add_argument("chemin", nargs="?",
+                   help="dossier d'un album, ou dossier contenant plusieurs "
+                        "albums (sans chemin : une fenêtre permet de le choisir)")
     p.add_argument("--dry-run", action="store_true",
                    help="affiche ce qui serait fait, sans rien convertir")
     p.add_argument("--dest", help="dossier de destination (par défaut : "
@@ -323,6 +479,9 @@ def analyser_arguments():
     p.add_argument("--timeout", type=int, default=600,
                    help="attente max de l'import par album, en secondes "
                         "(défaut : 600)")
+    p.add_argument("--pochettes-seules", action="store_true",
+                   help="envoie seulement les pochettes en ligne (albums déjà "
+                        "importés), sans rien convertir ni importer")
     p.add_argument("--version", action="version",
                    version="{} {}".format(NOM_OUTIL, VERSION))
     return p.parse_args()
@@ -332,6 +491,12 @@ def main():
     args = analyser_arguments()
     entete()
 
+    if not args.chemin:
+        args.chemin = choisir_dossier()
+        if not args.chemin:
+            erreur("Aucun dossier choisi.")
+            return 2
+
     source = os.path.abspath(os.path.expanduser(args.chemin))
     if not os.path.isdir(source):
         erreur("Dossier introuvable : {}".format(source))
@@ -339,6 +504,23 @@ def main():
 
     if not verifier_ffmpeg() and not args.dry_run:
         return 2
+
+    pochettes = config_pochettes()
+    if args.pochettes_seules:
+        if not pochettes:
+            erreur("Pochettes en ligne non configurées ({}).".format(CONFIG_POCHETTES))
+            return 2
+        albums = lister_albums(source)
+        for album in albums:
+            info("▶ {}".format(os.path.basename(album.rstrip(os.sep))))
+            inv = inventaire_album(album)
+            fichiers = [os.path.join(album, r) for r in inv["flac"] + inv["mp3"]]
+            if args.dry_run:
+                info("    enverrait la pochette en ligne")
+                continue
+            envoyer_pochettes([(f, trouver_pochette(os.path.dirname(f))) for f in fichiers],
+                              pochettes)
+        return 0 if albums else 1
 
     # Destination : --dest ou le dossier d'ajout automatique de Musique
     if args.dest:
@@ -367,6 +549,9 @@ def main():
 
     reussis, echecs, ignores = [], [], []
     extras_envoyes = False
+    # Musique n'importe pas les fichiers en plus (images, PDF...) : il les
+    # entasse dans « Not Added ». On ne les copie donc que vers --dest.
+    copier_extras = bool(args.dest)
 
     # Un seul dossier temporaire pour toute la session, supprimé à la fin
     dossier_temp = None if args.dry_run else tempfile.mkdtemp(prefix="flac-to-apple-")
@@ -384,7 +569,7 @@ def main():
                     info("    convertirait en ALAC : {}".format(r))
                 for r in inv["mp3"]:
                     info("    copierait (MP3)      : {}".format(r))
-                for r in inv["extras"]:
+                for r in (inv["extras"] if copier_extras else []):
                     info("    copierait (en plus)  : {}".format(r))
                 info("    → serait déplacé vers : {}\n".format(
                     os.path.join(dest, nom)))
@@ -394,7 +579,17 @@ def main():
             travail = os.path.join(dossier_temp, nom)
             try:
                 os.makedirs(travail)
-                traiter_album(album, inv, travail)
+                genre = choisir_genre(nom, genres_album(album, inv))
+                if genre:
+                    info("    Genre gardé : {}".format(genre))
+                traiter_album(album, inv, travail, genre, copier_extras)
+                if pochettes:
+                    envoyer_pochettes(
+                        [(os.path.join(travail, os.path.splitext(r)[0] + ".m4a"), None)
+                         for r in inv["flac"]]
+                        + [(os.path.join(travail, r), trouver_pochette(os.path.dirname(os.path.join(album, r))))
+                           for r in inv["mp3"]],
+                        pochettes)
                 # Album complet : on l'envoie à Musique
                 cible = nom_libre(dest, nom)
                 shutil.move(travail, cible)
@@ -406,7 +601,7 @@ def main():
                         raise RuntimeError("titres refusés par Musique : "
                                            + ", ".join(refuses))
                     info("    ✓ importé dans Musique")
-                extras_envoyes = extras_envoyes or bool(inv["extras"])
+                extras_envoyes = extras_envoyes or (copier_extras and bool(inv["extras"]))
                 reussis.append(nom)
             except Exception as e:  # un album raté n'arrête pas les autres
                 erreur("Échec de l'album « {} » : {}".format(nom, e))
