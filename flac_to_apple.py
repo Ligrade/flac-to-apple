@@ -25,7 +25,7 @@ import tempfile
 import time
 
 NOM_OUTIL = "FLAC to Apple"
-VERSION = "0.1"
+VERSION = "0.2"
 
 # Extensions reconnues
 EXT_FLAC = {".flac"}

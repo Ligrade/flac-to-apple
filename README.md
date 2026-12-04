@@ -2,40 +2,62 @@
 
 <h1 align="center">FLAC to Apple</h1>
 
-<p align="center">Convertit vos albums FLAC en ALAC (Apple Lossless) et les ajoute directement à l'app Musique sur macOS.</p>
+<p align="center">
+  Glissez un album FLAC. Il arrive dans l'app Musique, en ALAC, sans perte.<br>
+  <sub>macOS · Python 3 · FFmpeg · v0.2</sub>
+</p>
 
 ---
 
-## Ce que fait l'outil
+## Pourquoi
 
-- Convertit chaque `.flac` en `.m4a` ALAC avec FFmpeg, **sans perte**, en gardant les métadonnées (titre, artiste, album, piste, année, genre…) et la pochette.
-- Intègre la pochette séparée (`cover.jpg`, `folder.png`…) quand le FLAC n'en a pas.
-- Copie les `.mp3` tels quels, ainsi que les fichiers en plus (pochette, livret…).
-- Envoie chaque album terminé dans le dossier « Ajouter automatiquement à Musique », puis attend que Musique l'ait importé.
-- **Ne modifie jamais vos fichiers d'origine** : tout se fait dans un dossier temporaire, supprimé à la fin.
-- Si un album échoue, passe au suivant et affiche un résumé (réussis, échecs, titres ignorés).
+L'app Musique d'Apple ne lit pas le FLAC. Elle lit l'**ALAC** (Apple Lossless), qui offre la même qualité, sans perte. FLAC to Apple fait la conversion et l'import en une seule étape, en gardant les tags et les pochettes.
 
-## Prérequis
+## Fonctionnalités
 
-- macOS avec l'app Musique
-- Python 3 (fourni avec macOS)
-- FFmpeg :
+- **Sans perte** : chaque `.flac` devient un `.m4a` ALAC, à la même résolution (16 ou 24 bits, jusqu'à 192 kHz).
+- **Métadonnées conservées** : titre, artiste, artiste de l'album, album, numéro de piste, année et genre.
+- **Pochette** : celle du FLAC est gardée. S'il n'en a pas, l'outil intègre `cover.jpg`, `folder.png`… trouvé dans le dossier.
+- **MP3** : copiés tels quels, sans réencodage.
+- **Import automatique** : chaque album terminé part dans le dossier « Ajouter automatiquement à Musique ». L'outil attend ensuite que Musique l'ait importé.
+- **Originaux intacts** : rien n'est modifié, déplacé ni supprimé. Le travail se fait dans un dossier temporaire, effacé à la fin, même en cas d'erreur.
+- **Plusieurs albums d'un coup** : si un album échoue, l'outil passe au suivant et le signale dans le résumé.
 
-```bash
-brew install ffmpeg
-```
+## Installation
 
-## L'app (glisser-déposer)
+1. Installez FFmpeg (avec [Homebrew](https://brew.sh)) :
 
-Construisez l'app une fois (Xcode ou les Command Line Tools sont nécessaires) :
+   ```bash
+   brew install ffmpeg
+   ```
 
-```bash
-zsh app/build.sh
-```
+2. Récupérez le projet :
 
-Puis ouvrez **FLAC to Apple.app** et glissez un dossier d'album dans la fenêtre, déposez-le sur l'icône du Dock, ou cliquez sur « Choisir un dossier… ». La case « Simulation » montre ce qui serait fait sans rien convertir.
+   ```bash
+   git clone https://github.com/Ligrade/flac-to-apple.git
+   ```
 
-## En ligne de commande
+3. Construisez l'app (il faut Xcode ou les Command Line Tools) :
+
+   ```bash
+   cd flac-to-apple && zsh app/build.sh
+   ```
+
+   **FLAC to Apple.app** apparaît dans le dossier. Glissez-la dans Applications ou dans le Dock.
+
+## Utilisation
+
+### Avec l'app
+
+Ouvrez **FLAC to Apple**, puis au choix :
+
+- glissez un dossier d'album dans la fenêtre ;
+- déposez-le sur l'icône de l'app dans le Dock ;
+- cliquez sur **Choisir un dossier…**.
+
+La fenêtre affiche l'album et le titre en cours. Une petite animation confirme la fin, puis l'app revient à « Glissez un album ici », prête pour le suivant. Le bouton **Arrêter** interrompt proprement la conversion.
+
+### En ligne de commande
 
 ```bash
 python3 flac_to_apple.py "/chemin/vers/album"
@@ -44,19 +66,29 @@ python3 flac_to_apple.py "/chemin/vers/dossier_d_albums" --dry-run
 
 | Option | Rôle |
 |---|---|
-| `--dry-run` | affiche ce qui serait fait, sans rien convertir |
-| `--dest DOSSIER` | autre dossier de destination que celui de Musique |
-| `--no-wait` | ne pas attendre l'import par Musique |
-| `--timeout N` | attente max de l'import par album, en secondes (600 par défaut) |
+| `--dry-run` | montre ce qui serait fait, sans rien convertir |
+| `--dest DOSSIER` | envoie dans un autre dossier que celui de Musique |
+| `--no-wait` | n'attend pas l'import par Musique |
+| `--timeout N` | attente maximale de l'import par album, en secondes (600 par défaut) |
 
-Alias pratique, à ajouter dans `~/.zshrc` :
+Pour taper simplement `flac-to-apple "/chemin/vers/album"`, ajoutez cet alias dans `~/.zshrc` :
 
 ```bash
-alias flac-to-apple='python3 "/chemin/vers/flac_to_apple.py"'
+alias flac-to-apple='python3 "/chemin/vers/flac-to-apple/flac_to_apple.py"'
 ```
 
 ## Bon à savoir
 
-- Un dossier qui contient directement des titres est traité comme un album (sous-dossiers `CD1`, `CD2`… compris). Sinon, chacun de ses sous-dossiers est un album.
-- Les formats autres que FLAC et MP3 (`.wav`, `.ogg`…) sont ignorés et listés dans le résumé.
-- Musique n'importe pas les fichiers en plus (images, PDF…) : il les range dans le sous-dossier « Not Added ».
+- **Album ou bibliothèque ?** Un dossier qui contient directement des titres est un album (sous-dossiers `CD1`, `CD2`… compris). Sinon, chacun de ses sous-dossiers est traité comme un album.
+- **Autres formats** : `.wav`, `.ogg`, `.ape`… sont ignorés et listés dans le résumé.
+- **Fichiers en plus** : Musique n'importe pas les images, PDF ou livrets. Il les range dans le sous-dossier « Not Added » du dossier d'ajout automatique.
+- **Musique doit être ouverte** pour importer. L'outil la lance en arrière-plan si besoin.
+
+## Structure
+
+```
+flac_to_apple.py      outil en ligne de commande (le moteur)
+app/FLACtoApple.swift app macOS SwiftUI, qui lance le moteur
+app/build.sh          construit FLAC to Apple.app
+app/icone.swift       dessine l'icône
+```

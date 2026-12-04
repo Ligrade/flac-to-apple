@@ -13,7 +13,6 @@ final class Moteur: ObservableObject {
     enum Etat { case attente, enCours, termine }
 
     @Published var etat: Etat = .attente
-    @Published var simulation = false
     @Published var journal = ""
     @Published var albumEnCours = ""
     @Published var titreEnCours = ""
@@ -41,9 +40,7 @@ final class Moteur: ObservableObject {
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        var args = ["-u", script, url.path]
-        if simulation { args.append("--dry-run") }
-        p.arguments = args
+        p.arguments = ["-u", script, url.path]
 
         // Une app lancée depuis le Finder n'a pas le PATH du terminal :
         // on ajoute les emplacements habituels de ffmpeg.
@@ -68,8 +65,10 @@ final class Moteur: ObservableObject {
             Task { @MainActor in
                 if let t = String(data: fin, encoding: .utf8), !t.isEmpty { self?.recevoir(t) }
                 self?.recevoir("\n")
-                self?.etat = .termine
                 self?.process = nil
+                withAnimation(.spring(response: 0.45, dampingFraction: 0.8)) {
+                    self?.etat = .termine
+                }
             }
         }
         do {
@@ -84,7 +83,10 @@ final class Moteur: ObservableObject {
     /// Arrêt propre : SIGINT, pour que le script supprime son dossier temporaire.
     func arreter() { process?.interrupt() }
 
-    func recommencer() { etat = .attente; journal = ""; dossier = nil }
+    func recommencer() {
+        withAnimation(.easeInOut(duration: 0.35)) { etat = .attente }
+        journal = ""; dossier = nil
+    }
 
     private func recevoir(_ texte: String) {
         journal += texte
@@ -106,7 +108,7 @@ final class Moteur: ObservableObject {
             titreEnCours = String(ligne[deux.upperBound...])
         } else if ligne.hasPrefix("Attente de l'import") {
             titreEnCours = "Import dans Musique…"
-        } else if let n = nombre(ligne, apres: "Albums réussis") ?? nombre(ligne, apres: "Albums à traiter") {
+        } else if let n = nombre(ligne, apres: "Albums réussis") {
             reussis = n
         } else if let n = nombre(ligne, apres: "Albums en échec") {
             echecs = n
@@ -126,15 +128,14 @@ final class Moteur: ObservableObject {
 struct ContentView: View {
     @EnvironmentObject var moteur: Moteur
     @State private var survol = false
-    @State private var voirJournal = false
 
     var body: some View {
         VStack(spacing: 0) {
-            Group {
+            ZStack {
                 switch moteur.etat {
-                case .attente: zoneDepot
-                case .enCours: vueProgression
-                case .termine: vueResume
+                case .attente: zoneDepot.transition(.opacity)
+                case .enCours: vueProgression.transition(.opacity)
+                case .termine: VueFin().transition(.opacity)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -176,21 +177,15 @@ struct ContentView: View {
                 return true
             }
 
-            HStack {
-                Toggle("Simulation (rien n'est converti)", isOn: $moteur.simulation)
-                    .toggleStyle(.checkbox)
-                    .font(.callout)
-                Spacer()
-                Button("Choisir un dossier…", action: choisir)
-                    .controlSize(.large)
-                    .keyboardShortcut("o")
-            }
+            Button("Choisir un dossier…", action: choisir)
+                .controlSize(.large)
+                .keyboardShortcut("o")
         }
     }
 
     private var vueProgression: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text(moteur.simulation ? "Simulation…" : "Conversion en cours…")
+            Text("Conversion en cours…")
                 .font(.system(size: 22, weight: .semibold))
             let (n, total) = moteur.progressionAlbums
             ProgressView(value: Double(max(n - 1, 0)), total: Double(max(total, 1)))
@@ -205,45 +200,6 @@ struct ContentView: View {
                 Spacer()
                 Button("Arrêter", role: .cancel) { moteur.arreter() }
             }
-        }
-    }
-
-    private var vueResume: some View {
-        VStack(spacing: 18) {
-            Image(systemName: moteur.echecs == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .font(.system(size: 48))
-                .foregroundStyle(moteur.echecs == 0 ? Color.green : Color.orange)
-            Text(moteur.simulation ? "Simulation terminée" : "Terminé")
-                .font(.system(size: 22, weight: .semibold))
-            HStack(spacing: 28) {
-                chiffre(moteur.reussis, moteur.simulation ? "à traiter" : "réussis")
-                chiffre(moteur.echecs, "en échec")
-                chiffre(moteur.ignores, "titres ignorés")
-            }
-            DisclosureGroup("Détails", isExpanded: $voirJournal) {
-                journalView.frame(height: 180)
-            }
-            .font(.callout)
-            Spacer(minLength: 0)
-            HStack {
-                if moteur.simulation, let d = moteur.dossier {
-                    Button("Convertir pour de vrai") {
-                        moteur.simulation = false
-                        moteur.lancer(d)
-                    }
-                }
-                Spacer()
-                Button("Nouvel album") { moteur.recommencer() }
-                    .keyboardShortcut(.defaultAction)
-                    .controlSize(.large)
-            }
-        }
-    }
-
-    private func chiffre(_ n: Int, _ legende: String) -> some View {
-        VStack(spacing: 2) {
-            Text("\(n)").font(.system(size: 28, weight: .semibold, design: .rounded))
-            Text(legende).font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -270,6 +226,56 @@ struct ContentView: View {
         panel.prompt = "Convertir"
         panel.message = "Choisissez un dossier d'album (ou un dossier d'albums)"
         if panel.runModal() == .OK, let url = panel.url { moteur.lancer(url) }
+    }
+}
+
+// MARK: - Animation de fin, puis retour à « Glissez un album ici »
+
+struct VueFin: View {
+    @EnvironmentObject var moteur: Moteur
+    @State private var cercle: CGFloat = 0
+    @State private var coche = false
+    @State private var texte = false
+
+    private var ok: Bool { moteur.echecs == 0 && moteur.reussis > 0 }
+    private var couleur: Color { ok ? .green : .orange }
+    private var message: String {
+        if ok { return moteur.reussis > 1 ? "\(moteur.reussis) albums ajoutés à Musique" : "Ajouté à Musique" }
+        if moteur.reussis == 0 && moteur.echecs == 0 { return "Aucun album converti" }
+        return moteur.echecs > 1 ? "\(moteur.echecs) albums en échec" : "1 album en échec"
+    }
+
+    var body: some View {
+        VStack(spacing: 22) {
+            ZStack {
+                // anneau qui se dessine
+                Circle()
+                    .trim(from: 0, to: cercle)
+                    .stroke(couleur, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .frame(width: 96, height: 96)
+                // coche (ou alerte) qui apparaît avec un rebond
+                Image(systemName: ok ? "checkmark" : "exclamationmark")
+                    .font(.system(size: 42, weight: .bold))
+                    .foregroundStyle(couleur)
+                    .scaleEffect(coche ? 1 : 0.3)
+                    .opacity(coche ? 1 : 0)
+            }
+            Text(message)
+                .font(.system(size: 20, weight: .semibold))
+                .opacity(texte ? 1 : 0)
+                .offset(y: texte ? 0 : 8)
+        }
+        .onAppear {
+            withAnimation(.easeOut(duration: 0.5)) { cercle = 1 }
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.55).delay(0.35)) { coche = true }
+            withAnimation(.easeOut(duration: 0.3).delay(0.5)) { texte = true }
+        }
+        .task {
+            // un échec reste un peu plus longtemps à l'écran
+            try? await Task.sleep(for: .seconds(ok ? 1.8 : 3.5))
+            moteur.recommencer()
+        }
     }
 }
 
