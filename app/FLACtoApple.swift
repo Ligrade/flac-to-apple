@@ -20,7 +20,28 @@ final class Moteur: ObservableObject {
         let id = UUID()
     }
 
+    /// Un album, tel que le script le décrit.
+    struct Album: Codable, Equatable {
+        var titre = "", artiste = "", genre = "", titres = 0
+        var pochette: String?
+        var sousTitre: String {
+            [titres > 1 ? "\(titres) titres" : "1 titre", genre].filter { !$0.isEmpty }.joined(separator: ", ")
+        }
+    }
+
+    /// Le script demande un genre et attend la réponse.
+    struct Question: Equatable {
+        let album, artiste: String
+        let genres: [String]
+        let absent: Bool        // aucun genre dans les fichiers : ce sont des propositions
+        let pochette: String?
+    }
+
     @Published var etat: Etat = .attente
+    @Published var album: Album?
+    @Published var question: Question?
+    /// Les 2 derniers albums importés, le plus récent d'abord.
+    @Published var recents: [Album] = []
     @Published var journal = ""
     @Published var albumEnCours = ""
     @Published var titreEnCours = ""
@@ -37,8 +58,23 @@ final class Moteur: ObservableObject {
     @Published var dossier: URL?
 
     private var process: Process?
+    private var entree: Pipe?   // pour répondre au script
     private var reste = Data()   // bout de ligne pas encore terminé
     private var dansResume = false
+
+    /// Vignettes des pochettes, dans les caches de l'app.
+    private let vignettes = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent(Bundle.main.bundleIdentifier ?? "flac-to-apple").appendingPathComponent("pochettes")
+
+    init() {
+        signal(SIGPIPE, SIG_IGN)   // répondre à un script déjà arrêté ne doit pas fermer l'app
+        if let d = UserDefaults.standard.data(forKey: "recents"),
+           let r = try? JSONDecoder().decode([Album].self, from: d) { recents = r }
+        // Ne garde que les vignettes encore affichées
+        let gardees = Set(recents.compactMap(\.pochette).map { ($0 as NSString).lastPathComponent })
+        for f in (try? FileManager.default.contentsOfDirectory(at: vignettes, includingPropertiesForKeys: nil)) ?? []
+        where !gardees.contains(f.lastPathComponent) { try? FileManager.default.removeItem(at: f) }
+    }
 
     /// Avancement global de 0 à 1 : albums finis + part de l'album en cours.
     var avancement: Double {
@@ -59,14 +95,14 @@ final class Moteur: ObservableObject {
         journal = ""; reste = Data()
         albumEnCours = ""; titreEnCours = ""
         progressionAlbums = (0, 0); progressionTitres = (0, 0)
-        resultat = nil
+        resultat = nil; album = nil; question = nil
         reussis = 0; echecs = 0; ignores = 0; attentes = 0
         lignesAlbums = []; lignesIgnores = []; dansResume = false
         etat = .enCours
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        p.arguments = ["-u", script] + urls.map(\.path)
+        p.arguments = ["-u", script, "--app", vignettes.path] + urls.map(\.path)
 
         // Une app lancée depuis le Finder n'a pas le PATH du terminal :
         // on ajoute les emplacements habituels de ffmpeg.
@@ -80,6 +116,9 @@ final class Moteur: ObservableObject {
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
+        let entree = Pipe()
+        p.standardInput = entree
+        self.entree = entree
         pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
             let data = h.availableData
             guard !data.isEmpty else { return }
@@ -143,6 +182,7 @@ final class Moteur: ObservableObject {
             let r = Resultat(ok: ok, message: message, details: code != 130 && (!ok || ignores > 0))
             withAnimation(.spring(response: 0.45, dampingFraction: 0.8)) {
                 resultat = r
+                question = nil
                 etat = .attente
             }
             // Le badge disparaît au bout de 5 s (sauf si un autre album a été lancé entre-temps).
@@ -158,6 +198,51 @@ final class Moteur: ObservableObject {
     /// Arrêt propre : SIGINT, pour que le script supprime son dossier temporaire.
     func arreter() { process?.interrupt() }
 
+    /// Réponse à la question du genre. nil : garder les fichiers tels quels.
+    func repondre(_ genre: String?) {
+        guard question != nil else { return }
+        let reponse: [String: Any] = ["genre": genre ?? NSNull()]
+        if let d = try? JSONSerialization.data(withJSONObject: reponse) {
+            try? entree?.fileHandleForWriting.write(contentsOf: d + Data("\n".utf8))
+        }
+        withAnimation(.easeOut(duration: 0.2)) { question = nil }
+    }
+
+    /// Lignes « @@{json} » du script : album en cours, question, album importé.
+    private func evenement(_ json: Substring) {
+        guard let o = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+              let type = o["type"] as? String else { return }
+        func texte(_ cle: String) -> String { o[cle] as? String ?? "" }
+        if type == "genre" {
+            withAnimation(.easeOut(duration: 0.2)) {
+                question = Question(album: texte("album"), artiste: texte("artiste"),
+                                    genres: o["genres"] as? [String] ?? [], absent: o["absent"] as? Bool ?? false,
+                                    pochette: o["pochette"] as? String)
+            }
+            NSApp.requestUserAttention(.informationalRequest)
+            return
+        }
+        let a = Album(titre: texte("titre"), artiste: texte("artiste"), genre: texte("genre"),
+                      titres: o["titres"] as? Int ?? 0, pochette: o["pochette"] as? String)
+        if type == "album" {
+            album = a
+        } else if type == "importe" {
+            let autres = recents.filter { $0.titre != a.titre || $0.artiste != a.artiste }
+            withAnimation(.easeOut(duration: 0.25)) { recents = Array(([a] + autres).prefix(2)) }
+            garderRecents()
+        }
+    }
+
+    /// Retire un album de « Derniers ajouts ». Rien ne change dans Musique.
+    func oublier(_ a: Album) {
+        withAnimation(.easeOut(duration: 0.2)) { recents.removeAll { $0.cle == a.cle } }
+        garderRecents()
+    }
+
+    private func garderRecents() {
+        UserDefaults.standard.set(try? JSONEncoder().encode(recents), forKey: "recents")
+    }
+
 
     /// Décode par lignes entières : une lecture peut s'arrêter au milieu d'un accent.
     private func recevoir(_ octets: Data) {
@@ -165,8 +250,11 @@ final class Moteur: ObservableObject {
         guard let fin = reste.lastIndex(of: UInt8(ascii: "\n")) else { return }
         let texte = String(decoding: reste[...fin], as: UTF8.self)
         reste = Data(reste[reste.index(after: fin)...])
-        journal += texte
-        for ligne in texte.components(separatedBy: "\n").dropLast() { analyser(ligne) }
+        for ligne in texte.components(separatedBy: "\n").dropLast() {
+            if ligne.hasPrefix("@@") { evenement(ligne.dropFirst(2)); continue }
+            journal += ligne + "\n"
+            analyser(ligne)
+        }
     }
 
     /// Repère album, titre et résumé dans la sortie du script.
@@ -215,106 +303,206 @@ struct ContentView: View {
     @EnvironmentObject var moteur: Moteur
     @State private var survol = false
     @State private var voirDetails = false
+    @State private var voirJournal = false
+    @State private var genre = ""
 
     var body: some View {
         VStack(spacing: 0) {
             ZStack {
                 switch moteur.etat {
                 case .attente: zoneDepot.transition(.opacity)
-                case .enCours: vueProgression.transition(.opacity)
+                case .enCours: enCours.transition(.opacity)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(28)
+            .padding(20)
+            if !moteur.recents.isEmpty { derniersAjouts }
         }
-        .frame(minWidth: 460, minHeight: 440)
+        .frame(minWidth: 500, minHeight: 440)
         .background(.background)
-    }
-
-    // Zone où l'on glisse le dossier
-    private var zoneDepot: some View {
-        VStack(spacing: 22) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(survol ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03))
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .strokeBorder(survol ? Color.accentColor : Color.primary.opacity(0.18),
-                                  style: StrokeStyle(lineWidth: 1.5, dash: [7, 6]))
-                VStack(spacing: 14) {
-                    Image(systemName: "music.note.list")
-                        .font(.system(size: 46, weight: .light))
-                        .foregroundStyle(survol ? Color.accentColor : .secondary)
-                    Text("Glissez un album ici")
-                        .font(.system(size: 22, weight: .semibold))
-                    Text("Un dossier d'album, ou un dossier qui contient plusieurs albums.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 280)
-                }
-            }
-            .animation(.easeOut(duration: 0.15), value: survol)
-            .onDrop(of: [.fileURL], isTargeted: $survol) { fournisseurs in
-                let elements = fournisseurs.filter { $0.canLoadObject(ofClass: URL.self) }
-                guard !elements.isEmpty else { return false }
-                // Le chargement doit démarrer ici, avant de rendre la main au système.
-                // Tous les dossiers déposés partent ensuite ensemble, dans un seul lancement.
-                let groupe = DispatchGroup()
-                var dossiers = [URL?](repeating: nil, count: elements.count)
-                for (i, element) in elements.enumerated() {
-                    groupe.enter()
-                    _ = element.loadObject(ofClass: URL.self) { url, _ in
-                        DispatchQueue.main.async {
-                            dossiers[i] = url
-                            groupe.leave()
-                        }
-                    }
-                }
-                groupe.notify(queue: .main) {
-                    let prets = dossiers.compactMap { $0 }
-                    Task { @MainActor in moteur.lancer(prets) }
-                }
-                return true
-            }
-
-            Button("Choisir un dossier…", action: choisir)
-                .controlSize(.large)
-                .keyboardShortcut("o")
-
-            if let r = moteur.resultat {
-                VStack(spacing: 10) {
-                    BadgeResultat(resultat: r)
-                    if r.details {
-                        Button("Voir les détails") { voirDetails = true }
-                            .buttonStyle(.link)
-                    }
-                }
-                .transition(.scale(scale: 0.85).combined(with: .opacity))
-            }
-        }
+        // On peut lâcher les dossiers n'importe où dans la fenêtre
+        .onDrop(of: [.fileURL], isTargeted: $survol, perform: deposer)
         .sheet(isPresented: $voirDetails) { vueDetails }
     }
 
-    private var vueProgression: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text("Conversion en cours…")
+    // MARK: Accueil
+
+    private var zoneDepot: some View {
+        let actif = survol
+        return VStack(spacing: 0) {
+            OndeFleche(descend: actif)
+                .frame(width: 76, height: 76)
+                .padding(.bottom, 14)
+            Text("Glissez un album ici")
                 .font(.system(size: 22, weight: .semibold))
-            let (n, total) = moteur.progressionAlbums
-            ProgressView(value: moteur.avancement)
-                .animation(.easeOut(duration: 0.3), value: moteur.avancement)
-            VStack(alignment: .leading, spacing: 6) {
-                Text(total > 0 ? "Album \(n) sur \(total)" : "Préparation…")
-                    .font(.caption).foregroundStyle(.secondary)
-                Text(moteur.albumEnCours).font(.headline).lineLimit(1)
-                Text(moteur.titreEnCours).font(.callout).foregroundStyle(.secondary).lineLimit(1)
-            }
-            journalView.frame(maxHeight: .infinity)
-            HStack {
-                Spacer()
-                Button("Arrêter", role: .cancel) { moteur.arreter() }
+                .padding(.bottom, 5)
+            Text("FLAC, M4A ou MP3. Un album, plusieurs, ou quelques titres.")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.bottom, 18)
+            Button("Choisir un dossier…", action: choisir)
+                .buttonStyle(.borderedProminent)
+                .tint(.rougeApp)
+                .controlSize(.large)
+                .keyboardShortcut("o")
+            if let r = moteur.resultat {
+                HStack(spacing: 12) {
+                    BadgeResultat(resultat: r)
+                    if r.details {
+                        Button("Voir les détails") { voirDetails = true }.buttonStyle(.link)
+                    }
+                }
+                .padding(.top, 18)
+                .transition(.opacity)
             }
         }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(actif ? Color.rougeApp.opacity(0.10) : Color.primary.opacity(0.03))
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(actif ? Color.rougeApp : Color.primary.opacity(0.18),
+                              style: StrokeStyle(lineWidth: 1.5, dash: actif ? [] : [7, 6]))
+        }
+        .animation(.easeOut(duration: 0.2), value: actif)
     }
+
+    // MARK: Conversion
+
+    private var enCours: some View {
+        let q = moteur.question
+        return HStack(spacing: 28) {
+            Pochette(chemin: q != nil ? q?.pochette : moteur.album?.pochette, rayon: 12)
+                .frame(minWidth: 130, maxWidth: 210)
+                .shadow(color: .black.opacity((q != nil ? q?.pochette : moteur.album?.pochette) == nil ? 0 : 0.25), radius: 14, y: 8)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(q?.album ?? moteur.album?.titre ?? "Lecture des titres…")
+                    .font(.system(size: 22, weight: .semibold))
+                    .lineLimit(2)
+                Text(q?.artiste ?? moteur.album?.artiste ?? " ")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.top, 3)
+                if let q { choixGenre(q) } else { progression }
+            }
+            .frame(minWidth: 260, maxWidth: 380, alignment: .leading)
+            .layoutPriority(1)   // en fenêtre étroite, c'est la pochette qui rétrécit
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .animation(.easeOut(duration: 0.25), value: moteur.album)
+    }
+
+    private var progression: some View {
+        let (n, total) = moteur.progressionAlbums
+        let (t, titres) = moteur.progressionTitres
+        let importe = titres > 0 && t == titres
+        return VStack(alignment: .leading, spacing: 0) {
+            Group {
+                if importe || total == 0 { ProgressView().progressViewStyle(.linear).tint(.rougeApp) } else {
+                    ProgressView(value: moteur.avancement)
+                        .tint(.rougeApp)
+                        .animation(.easeOut(duration: 0.3), value: moteur.avancement)
+                }
+            }
+            .padding(.top, 20)
+            HStack {
+                Text(total == 0 ? "Préparation" : importe ? "Import dans Musique" : "Titre \(min(t + 1, max(titres, 1))) sur \(max(titres, 1))")
+                Spacer()
+                if total > 1 { Text("Album \(n) sur \(total)") }
+            }
+            .font(.system(size: 12, weight: .medium))
+            .monospacedDigit()
+            .padding(.top, 8)
+            Text(importe || moteur.titreEnCours.isEmpty ? " " : nomTitre(moteur.titreEnCours))
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.top, 2)
+            HStack(spacing: 10) {
+                Button("Arrêter", role: .cancel) { moteur.arreter() }
+                Button("Journal") { voirJournal.toggle() }
+                    .popover(isPresented: $voirJournal, arrowEdge: .bottom) {
+                        journalView.frame(width: 420, height: 240).padding(12)
+                    }
+            }
+            .padding(.top, 18)
+        }
+    }
+
+    /// Question du genre, posée dans la fenêtre : propositions à cliquer, ou texte libre.
+    private func choixGenre(_ q: Moteur.Question) -> some View {
+        let choisi = genre.trimmingCharacters(in: .whitespaces)
+        return VStack(alignment: .leading, spacing: 0) {
+            Text(q.absent ? "Ces fichiers n'ont pas de genre. Lequel leur donner ?"
+                          : "Ces fichiers ont plusieurs genres. Lequel garder ?")
+                .font(.system(size: 13))
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 18)
+            if !q.genres.isEmpty {
+                EnLigne(espace: 7) {
+                    ForEach(q.genres, id: \.self) { g in
+                        Button(g) { genre = g }
+                            .buttonStyle(Puce(active: g.caseInsensitiveCompare(choisi) == .orderedSame))
+                    }
+                }
+                .padding(.top, 11)
+            }
+            TextField("Autre genre", text: $genre)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.large)
+                .padding(.top, 11)
+                .onSubmit { if !choisi.isEmpty { moteur.repondre(choisi) } }
+            // En fenêtre étroite, « Arrêter » passe dessous au lieu de couper les textes.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    reponses(q, choisi)
+                    Spacer()
+                    Button("Arrêter", role: .cancel) { moteur.arreter() }
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) { reponses(q, choisi) }
+                    Button("Arrêter", role: .cancel) { moteur.arreter() }
+                }
+            }
+            .padding(.top, 16)
+        }
+        .onAppear { genre = q.genres.first ?? "" }
+        .onChange(of: q) { genre = q.genres.first ?? "" }
+    }
+
+    @ViewBuilder private func reponses(_ q: Moteur.Question, _ choisi: String) -> some View {
+        Button("Garder ce genre") { moteur.repondre(choisi) }
+            .buttonStyle(.borderedProminent)
+            .tint(.rougeApp)
+            .keyboardShortcut(.defaultAction)
+            .disabled(choisi.isEmpty)
+        Button(q.absent ? "Sans genre" : "Garder tous") { moteur.repondre(nil) }
+    }
+
+    // MARK: Derniers ajouts
+
+    private var derniersAjouts: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Derniers ajouts").font(.system(size: 13, weight: .semibold))
+            HStack(spacing: 20) {
+                ForEach(moteur.recents, id: \.self.cle) { a in
+                    AjoutRecent(album: a) { moteur.oublier(a) }
+                }
+                if moteur.recents.count == 1 { Color.clear.frame(maxWidth: .infinity, maxHeight: 1) }
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 14)
+        .padding(.bottom, 18)
+        .background(Color.primary.opacity(0.04))
+        .overlay(alignment: .top) { Divider() }
+    }
+
+    // MARK: Détails et journal
 
     /// Ce qui n'est pas passé, avec la raison, puis le journal complet.
     private var vueDetails: some View {
@@ -326,7 +514,7 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(Array(moteur.lignesAlbums.enumerated()), id: \.offset) { Text($1) }
                         if !moteur.lignesIgnores.isEmpty {
-                            Text("Titres ignorés (format non pris en charge)").fontWeight(.semibold)
+                            Text("Titres ignorés").fontWeight(.semibold)
                             ForEach(Array(moteur.lignesIgnores.enumerated()), id: \.offset) { Text($1) }
                         }
                     }
@@ -361,14 +549,203 @@ struct ContentView: View {
         }
     }
 
+    // MARK: Ouvrir et déposer
+
     private func choisir() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Convertir"
-        panel.message = "Choisissez un dossier d'album (ou un dossier d'albums)"
-        if panel.runModal() == .OK, let url = panel.url { moteur.lancer([url]) }
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.folder, .mp3, .mpeg4Audio] + [UTType(filenameExtension: "flac")].compactMap { $0 }
+        // Toujours le même dossier de départ, s'il est réglé :
+        // defaults write fr.dynamicpage.flac-to-apple DossierImport "~/chemin"
+        if let d = UserDefaults.standard.string(forKey: "DossierImport") {
+            panel.directoryURL = URL(fileURLWithPath: (d as NSString).expandingTildeInPath, isDirectory: true)
+        }
+        panel.prompt = "Importer"
+        panel.message = "Choisissez un ou plusieurs albums"
+        if panel.runModal() == .OK { moteur.lancer(panel.urls) }
+    }
+
+    private func deposer(_ fournisseurs: [NSItemProvider]) -> Bool {
+        let elements = fournisseurs.filter { $0.canLoadObject(ofClass: URL.self) }
+        guard moteur.etat == .attente, !elements.isEmpty else { return false }
+        // Le chargement doit démarrer ici, avant de rendre la main au système.
+        // Tous les dossiers déposés partent ensuite ensemble, dans un seul lancement.
+        let groupe = DispatchGroup()
+        var dossiers = [URL?](repeating: nil, count: elements.count)
+        for (i, element) in elements.enumerated() {
+            groupe.enter()
+            _ = element.loadObject(ofClass: URL.self) { url, _ in
+                DispatchQueue.main.async {
+                    dossiers[i] = url
+                    groupe.leave()
+                }
+            }
+        }
+        groupe.notify(queue: .main) {
+            let prets = dossiers.compactMap { $0 }
+            Task { @MainActor in moteur.lancer(prets) }
+        }
+        return true
+    }
+
+    /// « CD1/01 - Titre.flac » → « 01 - Titre »
+    private func nomTitre(_ chemin: String) -> String {
+        ((chemin as NSString).lastPathComponent as NSString).deletingPathExtension
+    }
+}
+
+extension Moteur.Album { var cle: String { artiste + "\n" + titre } }
+
+extension Color {
+    /// Le rouge du logo, assez foncé pour porter du texte blanc.
+    static let rougeApp = Color(red: 0.86, green: 0.13, blue: 0.28)
+}
+
+// MARK: - Éléments
+
+/// Pochette carrée, ou le symbole de l'app s'il n'y en a pas.
+struct Pochette: View {
+    let chemin: String?
+    let rayon: CGFloat
+
+    var body: some View {
+        Color.primary.opacity(0.07)
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                if let chemin, let image = NSImage(contentsOfFile: chemin) {
+                    Image(nsImage: image).resizable().interpolation(.high).scaledToFill()
+                } else {
+                    GeometryReader { g in
+                        OndeFleche(descend: false).opacity(0.55)
+                            .frame(width: g.size.width * 0.5, height: g.size.width * 0.5)
+                            .position(x: g.size.width / 2, y: g.size.height / 2)
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: rayon, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: rayon, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5))
+            .accessibilityHidden(true)
+    }
+}
+
+/// Le symbole du logo : une onde dont la barre centrale est une flèche. Mêmes
+/// proportions que app/icone.swift. `descend` : la flèche plonge au survol.
+struct OndeFleche: View {
+    let descend: Bool
+    @Environment(\.accessibilityReduceMotion) private var sansAnimation
+
+    var body: some View {
+        GeometryReader { g in
+            let u = min(g.size.width, g.size.height) / 600   // le symbole tient dans 600 unités
+            ZStack {
+                ForEach([-242.0, -122, 122, 242], id: \.self) { x in
+                    let grande = abs(x) < 200
+                    Capsule().fill(Color.rougeApp.opacity(grande ? 0.75 : 0.5))
+                        .frame(width: 74 * u, height: (grande ? 262 : 160) * u)
+                        .position(x: (300 + x) * u, y: (grande ? 201 : 218) * u)
+                }
+                Path { p in
+                    p.move(to: CGPoint(x: 300 * u, y: 42 * u)); p.addLine(to: CGPoint(x: 300 * u, y: 550 * u))
+                    p.move(to: CGPoint(x: 162 * u, y: 412 * u)); p.addLine(to: CGPoint(x: 300 * u, y: 550 * u))
+                    p.addLine(to: CGPoint(x: 438 * u, y: 412 * u))
+                }
+                .stroke(Color.rougeApp, style: StrokeStyle(lineWidth: 84 * u, lineCap: .round, lineJoin: .round))
+                .offset(y: descend && !sansAnimation ? 60 * u : 0)
+            }
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Un album de « Derniers ajouts », avec une croix au survol pour le retirer de la liste.
+struct AjoutRecent: View {
+    let album: Moteur.Album
+    let retirer: () -> Void
+    @State private var survol = false
+    @State private var survolCroix = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 12) {
+                Pochette(chemin: album.pochette, rayon: 7).frame(width: 58, height: 58)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(album.titre).font(.system(size: 13, weight: .medium))
+                    Text(album.artiste).font(.system(size: 12)).foregroundStyle(.secondary)
+                    Text(album.sousTitre).font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .help("\(album.titre), \(album.artiste)")
+            .accessibilityElement(children: .combine)
+            .accessibilityAction(named: "Retirer de la liste", retirer)
+            // La place de la croix est réservée : le texte ne bouge pas au survol
+            Button(action: retirer) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(survolCroix ? .primary : .secondary)
+                    .frame(width: 22, height: 22)
+                    .background(Color.primary.opacity(survolCroix ? 0.18 : 0.09), in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .onHover { survolCroix = $0 }
+            .help("Retirer de la liste (l'album reste dans Musique)")
+            .opacity(survol ? 1 : 0)
+            .accessibilityHidden(true)
+        }
+        .contentShape(Rectangle())
+        .onHover { survol = $0 }
+        .animation(.easeOut(duration: 0.12), value: survol)
+        .contextMenu { Button("Retirer de la liste", action: retirer) }
+    }
+}
+
+/// Proposition de genre à cliquer.
+struct Puce: ButtonStyle {
+    let active: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .medium))
+            .lineLimit(1)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .foregroundStyle(active ? Color.white : Color.primary)
+            .background(active ? Color.rougeApp : Color.primary.opacity(configuration.isPressed ? 0.18 : 0.09), in: Capsule())
+            .contentShape(Capsule())
+    }
+}
+
+/// Range ses éléments à la suite, et passe à la ligne quand il n'y a plus de place.
+struct EnLigne: Layout {
+    let espace: CGFloat
+
+    private func places(_ vues: Subviews, _ largeur: CGFloat) -> ([CGPoint], CGSize) {
+        var points: [CGPoint] = [], x: CGFloat = 0, y: CGFloat = 0, ligne: CGFloat = 0, max: CGFloat = 0
+        for v in vues {
+            let t = v.sizeThatFits(ProposedViewSize(width: largeur, height: nil))
+            if x > 0, x + t.width > largeur { x = 0; y += ligne + espace; ligne = 0 }
+            points.append(CGPoint(x: x, y: y))
+            x += t.width + espace
+            ligne = Swift.max(ligne, t.height)
+            max = Swift.max(max, x - espace)
+        }
+        return (points, CGSize(width: max, height: y + ligne))
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        places(subviews, proposal.width ?? .infinity).1
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (v, p) in zip(subviews, places(subviews, bounds.width).0) {
+            v.place(at: CGPoint(x: bounds.minX + p.x, y: bounds.minY + p.y),
+                    proposal: ProposedViewSize(width: bounds.width, height: nil))
+        }
     }
 }
 
@@ -422,5 +799,6 @@ struct FLACtoAppleApp: App {
                 .onAppear { delegue.moteur = moteur }
         }
         .windowResizability(.contentMinSize)
+        .defaultSize(width: 720, height: 540)
     }
 }

@@ -3,8 +3,8 @@
 <h1 align="center">FLAC to AppleMusic</h1>
 
 <p align="center">
-  Glissez un album FLAC. Il arrive dans l'app Musique, en ALAC, sans perte.<br>
-  <sub>macOS · Python 3 · FFmpeg · v0.3</sub>
+  Glissez un album FLAC, M4A ou MP3. Il arrive dans l'app Musique, sans perte.<br>
+  <sub>macOS · Python 3 · FFmpeg · v0.3.1</sub>
 </p>
 
 ---
@@ -19,7 +19,8 @@ L'app Musique d'Apple ne lit pas le FLAC. Elle lit l'**ALAC** (Apple Lossless), 
 - **Métadonnées conservées** : titre, artiste, artiste de l'album, album, numéro et total de pistes et de disques, année et genre.
 - **Pochette** : celle du FLAC est gardée. S'il n'en a pas, l'outil intègre `cover.jpg`, `folder.png`… trouvé dans le dossier. Une image illisible est laissée de côté, sans bloquer l'album.
 - **FLAC abîmé signalé** : un fichier coupé ou corrompu met l'album en échec, au lieu d'arriver incomplet dans Musique.
-- **MP3** : copiés tels quels, sans réencodage.
+- **M4A et MP3** : copiés sans réencodage. Le fichier reste identique, sauf si un genre ou une pochette lui est ajouté. Un M4A sans pochette reçoit celle du dossier. Un M4A sans perte abîmé est signalé, comme un FLAC.
+- **Genre proposé** : si les fichiers n'ont pas de genre, l'app en propose, d'après l'artiste, les albums voisins et vos derniers choix. Rien n'est cherché sur Internet.
 - **Import automatique** : chaque album terminé part dans le dossier « Ajouter automatiquement à Musique ». L'outil attend ensuite que Musique l'ait importé. Si c'est trop long, l'album est annoncé « en attente » : il reste dans la file, et le relancer pendant ce temps ne l'ajoute pas deux fois.
 - **Originaux intacts** : rien n'est modifié, déplacé ni supprimé. Le travail se fait dans un dossier temporaire, effacé à la fin, même en cas d'erreur.
 - **Plusieurs albums d'un coup** : si un album échoue, l'outil passe au suivant et le signale dans le résumé.
@@ -52,11 +53,17 @@ L'app Musique d'Apple ne lit pas le FLAC. Elle lit l'**ALAC** (Apple Lossless), 
 
 Ouvrez **FLAC to AppleMusic**, puis au choix :
 
-- glissez un ou plusieurs dossiers d'albums dans la fenêtre (ou des fichiers FLAC et MP3 : seuls ceux-là sont convertis) ;
+- glissez un ou plusieurs dossiers d'albums dans la fenêtre (ou des fichiers FLAC, M4A et MP3 : seuls ceux-là sont pris) ;
 - déposez-le sur l'icône de l'app dans le Dock ;
 - cliquez sur **Choisir un dossier…**.
 
-La fenêtre affiche l'album et le titre en cours. Une petite animation confirme la fin, puis l'app revient à « Glissez un album ici », prête pour le suivant. En cas d'échec ou de titres ignorés, le message reste affiché avec **Voir les détails**. Le bouton **Arrêter** interrompt proprement la conversion.
+La fenêtre affiche la pochette, l'album et le titre en cours. Les deux derniers albums ajoutés restent visibles en bas ; au survol, une croix permet d'en retirer un de cette liste (il reste dans Musique). Une petite animation confirme la fin, puis l'app revient à « Glissez un album ici », prête pour le suivant. En cas d'échec ou de titres ignorés, le message reste affiché avec **Voir les détails**. Le bouton **Arrêter** interrompt proprement la conversion.
+
+Pour que **Choisir un dossier…** s'ouvre toujours au même endroit :
+
+```bash
+defaults write fr.dynamicpage.flac-to-apple DossierImport "~/Downloads"
+```
 
 ### En ligne de commande
 
@@ -97,7 +104,8 @@ Sans ce fichier, rien n'est envoyé. Pour un album déjà importé : `python3 fl
 ## Bon à savoir
 
 - **Album ou bibliothèque ?** Un dossier qui contient directement des titres, ou seulement des disques (`CD1`, `Disc 2`, `Bonus`…), est un album. La pochette placée à côté des disques sert pour tous. Sinon, chacun de ses sous-dossiers est traité comme un album.
-- **Plusieurs genres** : si un album en a plusieurs, une fenêtre propose d'en garder un. Toutes ces questions sont posées au début, avant la première conversion.
+- **Choix du genre** : la question est posée si un album n'a pas de genre ou en a plusieurs, toujours au début, avant la première conversion. Le genre choisi pour un artiste est retenu dans `~/.config/flac-to-apple/genres.json`.
+- **Même titre en FLAC et en M4A** : le FLAC est gardé, le M4A est ignoré.
 - **Autres formats** : `.wav`, `.ogg`, `.ape`… sont ignorés et listés dans le résumé.
 - **Fichiers en plus** : Musique n'importe pas les images, PDF ou livrets. L'outil ne les lui envoie donc pas (ils resteraient dans « Not Added »). Avec `--dest`, ils sont copiés avec l'album.
 - **Musique doit être ouverte** pour importer. L'outil la lance en arrière-plan si besoin.

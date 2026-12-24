@@ -8,6 +8,7 @@ d'Apple via le dossier « Ajouter automatiquement à Musique ».
 
 - Les fichiers d'origine ne sont jamais modifiés, déplacés ni supprimés.
 - Le travail se fait dans un dossier temporaire, supprimé à la fin.
+- Les M4A et MP3, déjà lus par Musique, sont copiés sans réencodage.
 - Seule dépendance externe : FFmpeg (ffmpeg + ffprobe).
 
 Utilisation :
@@ -16,7 +17,10 @@ Utilisation :
 """
 
 import argparse
+import collections
+import functools
 import glob
+import hashlib
 import json
 import os
 import re
@@ -29,14 +33,15 @@ import unicodedata
 import urllib.request
 
 NOM_OUTIL = "FLAC to AppleMusic"
-VERSION = "0.3"
+VERSION = "0.3.1"
 
 # Extensions reconnues
 EXT_FLAC = {".flac"}
-EXT_MP3 = {".mp3"}
+# Déjà lus par Musique : copiés sans réencodage
+EXT_COPIE = {".mp3", ".m4a"}
 # Formats audio non pris en charge par l'outil : comptés comme « titres ignorés »
 EXT_AUDIO_IGNORE = {".wav", ".aiff", ".aif", ".ogg", ".opus", ".ape", ".wv",
-                    ".wma", ".m4a", ".aac", ".dsf", ".dff", ".alac"}
+                    ".wma", ".aac", ".dsf", ".dff", ".alac"}
 EXT_IMAGE = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}
 # Noms de pochette séparée, par ordre de préférence
 NOMS_POCHETTE = ["cover", "folder", "front", "album", "albumart", "artwork"]
@@ -46,6 +51,9 @@ CONFIG_POCHETTES = os.path.expanduser("~/.config/flac-to-apple/pochettes.json")
 
 # Albums envoyés à Musique et pas encore tous importés (voir noter_envoi)
 FICHIER_ENVOIS = os.path.expanduser("~/.config/flac-to-apple/file-musique.json")
+
+# Genres déjà choisis ou rencontrés, pour les proposer (voir genres_proposes)
+FICHIER_GENRES = os.path.expanduser("~/.config/flac-to-apple/genres.json")
 
 # Dossier d'ajout automatique de Musique (le nom réel varie selon les Mac :
 # « Media » ou « Media.localized », d'où le motif glob)
@@ -65,6 +73,16 @@ def entete():
 
 def info(msg):
     print(msg, flush=True)
+
+
+# Lancé par l'app (--app) : dossier où déposer les vignettes. Sinon None.
+APP = None
+
+
+def evenement(type_, **donnees):
+    """Une ligne « @@{json} » que l'app lit, en plus du texte normal."""
+    if APP:
+        print("@@" + json.dumps(dict(donnees, type=type_), ensure_ascii=False), flush=True)
 
 
 def erreur(msg):
@@ -127,11 +145,11 @@ def extension(nom):
 
 
 def contient_audio(dossier, recursif):
-    """Indique si un dossier contient des fichiers FLAC ou MP3."""
+    """Indique si un dossier contient des fichiers FLAC, M4A ou MP3."""
     for racine, sous_dossiers, fichiers in os.walk(dossier):
         sous_dossiers[:] = [d for d in sous_dossiers if not est_cache(d)]
         for f in fichiers:
-            if not est_cache(f) and extension(f) in EXT_FLAC | EXT_MP3:
+            if not est_cache(f) and extension(f) in EXT_FLAC | EXT_COPIE:
                 return True
         if not recursif:
             return False
@@ -178,7 +196,7 @@ def lister_sources(sources):
             continue
         fichiers.setdefault(os.path.dirname(source), []).append(os.path.basename(source))
     for dossier, noms in fichiers.items():
-        if not any(extension(n) in EXT_FLAC | EXT_MP3 for n in noms):
+        if not any(extension(n) in EXT_FLAC | EXT_COPIE for n in noms):
             vides += [os.path.join(dossier, n) for n in noms]
             continue
         nom = os.path.splitext(noms[0])[0] if len(noms) == 1 else os.path.basename(dossier)
@@ -189,7 +207,7 @@ def lister_sources(sources):
 def inventaire_album(album, selection=None):
     """
     Classe les fichiers d'un album (ou la seule sélection). Renvoie un dict de
-    listes de chemins relatifs : flac, mp3, ignores (audio non pris en charge),
+    listes de chemins relatifs : flac, copies (MP3 et M4A), ignores (audio non pris en charge),
     extras.
     """
     if selection is not None:
@@ -200,24 +218,29 @@ def inventaire_album(album, selection=None):
             sous_dossiers[:] = sorted(d for d in sous_dossiers if not est_cache(d))
             chemins += [os.path.relpath(os.path.join(racine, f), album)
                         for f in sorted(fichiers) if not est_cache(f)]
-    inv = {"flac": [], "mp3": [], "ignores": [], "extras": []}
+    inv = {"flac": [], "copies": [], "ignores": [], "extras": []}
     for rel in chemins:
         ext = extension(rel)
         if ext in EXT_FLAC:
             inv["flac"].append(rel)
-        elif ext in EXT_MP3:
-            inv["mp3"].append(rel)
+        elif ext in EXT_COPIE:
+            inv["copies"].append(rel)
         elif ext in EXT_AUDIO_IGNORE:
             inv["ignores"].append(rel)
         else:
             inv["extras"].append(rel)
+    # « 01.flac » et « 01.m4a » donneraient le même fichier : on garde le FLAC
+    produits = {chemin_sortie(r).lower() for r in inv["flac"]}
+    doubles = [r for r in inv["copies"] if chemin_sortie(r).lower() in produits]
+    inv["copies"] = [r for r in inv["copies"] if r not in doubles]
+    inv["ignores"] += doubles
     return inv
 
 
 def tailles(album, inv):
     """{chemin produit: taille du fichier d'origine} pour les titres d'un album."""
     return {chemin_sortie(r): os.path.getsize(os.path.join(album, r))
-            for r in inv["flac"] + inv["mp3"]}
+            for r in inv["flac"] + inv["copies"]}
 
 
 def trouver_pochette(dossier, noms_connus=False):
@@ -336,51 +359,183 @@ def numeros_avec_total(t):
     return numeros
 
 
-def genres_choisis(nom, album, inv):
+def artiste_album(t):
+    """Artiste de l'album d'après les tags, sinon artiste du titre."""
+    return (t.get("album_artist") or t.get("albumartist") or t.get("artist") or "").strip()
+
+
+def lire_genres():
+    """Genres déjà utilisés : {"artistes": {artiste: genre}, "recents": [genre...]}."""
+    try:
+        with open(FICHIER_GENRES, encoding="utf-8") as f:
+            memoire = json.load(f)
+        if isinstance(memoire["artistes"], dict) and isinstance(memoire["recents"], list):
+            return memoire
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return {"artistes": {}, "recents": []}
+
+
+def noter_genre(artiste, genre, choisi):
     """
-    Genre à garder pour chaque FLAC : {chemin relatif: genre}. Le choix se fait
-    album par album (d'après les tags) : un dossier d'artiste peut en contenir
-    plusieurs, et le genre de l'un ne doit pas remplacer celui de l'autre.
+    Retient le genre d'un artiste, pour le proposer la prochaine fois. Un genre
+    `choisi` à la main passe toujours avant un genre lu dans les tags.
+    """
+    memoire = lire_genres()
+    cle, recents = normaliser(artiste), memoire["recents"]
+    if artiste and (choisi or cle not in memoire["artistes"]):
+        memoire["artistes"][cle] = genre
+    if choisi:
+        recents = [genre] + [g for g in recents if g != genre]
+    elif genre not in recents:
+        recents = recents + [genre]
+    memoire["recents"] = recents[:6]
+    try:
+        os.makedirs(os.path.dirname(FICHIER_GENRES), exist_ok=True)
+        with open(FICHIER_GENRES + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(memoire, f, ensure_ascii=False)
+        os.replace(FICHIER_GENRES + ".tmp", FICHIER_GENRES)
+    except OSError:
+        pass  # simple confort : sans cette mémoire, il y a juste moins de propositions
+
+
+@functools.lru_cache(maxsize=None)
+def genres_voisins(racine):
+    """[(artiste, genre)] des albums rangés à côté (40 dossiers au plus, 2 niveaux)."""
+    trouves, vus = [], 0
+    for dossier, sous_dossiers, fichiers in os.walk(racine):
+        sous_dossiers[:] = sorted(d for d in sous_dossiers if not est_cache(d))
+        if os.path.relpath(dossier, racine).count(os.sep) >= 1:
+            sous_dossiers[:] = []
+        titres = sorted(f for f in fichiers if not est_cache(f)
+                        and extension(f) in EXT_FLAC | EXT_COPIE)
+        if not titres:
+            continue
+        t = tags(os.path.join(dossier, titres[0]))
+        trouves += [(normaliser(artiste_album(t)), g)
+                    for g in separer_genres(t.get("genre", ""))[:1]]
+        vus += 1
+        if vus >= 40:
+            break
+    return trouves
+
+
+def genres_proposes(artiste, album):
+    """
+    Genres à proposer pour un album qui n'en a pas, le plus probable d'abord :
+    celui du même artiste, puis ceux des albums voisins, puis les derniers utilisés.
+    """
+    # Deux niveaux au-dessus (« complete/pseudo/album »), sans remonter jusqu'au
+    # dossier personnel : macOS demanderait l'accès à Documents, Bureau...
+    maison = os.path.expanduser("~")
+    voisins, racine = [], os.path.dirname(album)
+    if not (maison + os.sep).startswith(racine.rstrip(os.sep) + os.sep):
+        dessus = os.path.dirname(racine)
+        if not (maison + os.sep).startswith(dessus.rstrip(os.sep) + os.sep) and dessus != "/Volumes":
+            racine = dessus
+        voisins = genres_voisins(racine)
+    memoire, nom = lire_genres(), normaliser(artiste)
+    propositions = [memoire["artistes"].get(nom)] if nom else []
+    propositions += [g for a, g in voisins if a and a == nom]
+    propositions += [g for g, _ in collections.Counter(g for _, g in voisins).most_common()]
+    propositions += memoire["recents"]
+    return list(dict.fromkeys(g for g in propositions if g))[:6]
+
+
+def genres_choisis(nom, album, inv, tags_titres, vignette=None):
+    """
+    Genre à donner à chaque titre : ({chemin relatif: genre}, [(artiste, genre,
+    choisi)]). La question n'est posée que si l'album n'a aucun genre, ou s'il
+    en a plusieurs (tous les titres sont regardés). Le choix se fait album par
+    album : un dossier d'artiste peut en contenir plusieurs. La mémoire des
+    genres n'est pas touchée ici : elle est mise à jour quand l'album est réussi.
     """
     groupes = {}
-    for rel in inv["flac"]:
-        t = tags(os.path.join(album, rel))
+    for rel in inv["flac"] + inv["copies"]:
+        t = tags_titres[rel]
         titre = t.get("album", "").strip()
         artiste = (t.get("album_artist") or t.get("albumartist") or "").strip()
         cle = (titre.lower(), artiste.lower()) if titre else os.path.dirname(rel)
-        if cle not in groupes:
-            genres = separer_genres(t.get("genre", ""))  # ceux du premier titre
-            groupes[cle] = (titre or os.path.dirname(rel) or nom,
-                            genres, [])
-        groupes[cle][2].append(rel)
+        groupes.setdefault(cle, (titre or os.path.dirname(rel) or nom, artiste_album(t), []))[2].append(rel)
 
-    choix = {}
-    for titre, genres, titres in groupes.values():
-        affiche = titre if len(groupes) > 1 else nom
-        genre = choisir_genre(affiche, genres)
+    choix, notes = {}, []
+    for titre, artiste, titres in groupes.values():
+        # Tous les genres de tous les titres de l'album, sans doublon
+        genres = []
+        for r in titres:
+            for g in separer_genres(tags_titres[r].get("genre", "")):
+                if g.casefold() not in {x.casefold() for x in genres}:
+                    genres.append(g)
+        if len(genres) == 1:
+            notes.append((artiste, genres[0], False))
+            continue
+        affiche = titre if len(groupes) > 1 or APP else nom
+        genre = choisir_genre(affiche, artiste, genres or genres_proposes(artiste, album),
+                              absent=not genres, vignette=vignette)
         if genre:
             info("    Genre gardé pour « {} » : {}".format(affiche, genre))
+            notes.append((artiste, genre, True))
             choix.update((rel, genre) for rel in titres)
-    return choix
+    return choix, notes
 
 
-def choisir_genre(nom_album, genres):
+def choisir_genre(nom_album, artiste, genres, absent, vignette=None):
     """
-    Plusieurs genres : une fenêtre propose d'en garder un (le premier par
-    défaut). Renvoie le genre choisi, ou None pour garder les tags tels quels.
+    Demande quel genre garder, dans l'app ou dans une fenêtre. `absent` : les
+    fichiers n'ont aucun genre, `genres` sont des propositions. Renvoie le genre,
+    ou None pour garder les tags tels quels.
     """
-    if len(genres) < 2:
-        return None
-    liste = ", ".join('"{}"'.format(g.replace("\\", "").replace('"', "")) for g in genres)
-    nom = nom_album.replace("\\", "").replace('"', "")
-    script = ('choose from list {{{}}} with title "Genre" with prompt '
-              '"Genre à garder pour « {} » :" default items {{"{}"}} '
-              'OK button name "Garder" cancel button name "Tous"'
-              ).format(liste, nom, genres[0].replace("\\", "").replace('"', ""))
-    res = subprocess.run(["osascript", "-e", script], stdout=subprocess.PIPE,
+    if APP:
+        evenement("genre", album=nom_album, artiste=artiste, genres=genres, absent=absent,
+                  pochette=vignette)
+        reponse = sys.stdin.readline()
+        if not reponse:  # l'app a été quittée
+            raise KeyboardInterrupt
+        try:
+            return (json.loads(reponse).get("genre") or "").strip() or None
+        except (ValueError, AttributeError):
+            return None
+    if absent:
+        script = ('on run a\nreturn text returned of (display dialog "Aucun genre dans « " & item 1 of a '
+                  '& " ». Lequel lui donner ?" with title "Genre" default answer item 2 of a '
+                  'buttons {"Sans genre", "Garder"} default button "Garder" cancel button "Sans genre")\nend run')
+        arguments = [nom_album, genres[0] if genres else ""]
+    else:
+        script = ('on run a\nset g to items 2 thru -1 of a\nreturn choose from list g with title "Genre" '
+                  'with prompt "Genre à garder pour « " & item 1 of a & " » :" default items {item 1 of g} '
+                  'OK button name "Garder" cancel button name "Tous"\nend run')
+        arguments = [nom_album] + genres
+    res = subprocess.run(["osascript", "-e", script] + arguments, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, text=True)
     choix = res.stdout.strip()
     return None if not choix or choix == "false" else choix
+
+
+def fiche_album(nom, inv, tags_titres, genres):
+    """Ce que l'app affiche : titre, artiste, genre et nombre de titres."""
+    titres = inv["flac"] + inv["copies"]
+    albums = {tags_titres[r].get("album", "").strip() for r in titres}
+    artistes = {artiste_album(tags_titres[r]) for r in titres}
+    propre = next((g for g in (tags_titres[r].get("genre", "") for r in titres) if g), "")
+    return {"titre": (albums.pop() if len(albums) == 1 else "") or nom,
+            "artiste": artistes.pop() if len(artistes) == 1 else "Plusieurs artistes",
+            "genre": next(iter(genres.values()), "") or ", ".join(separer_genres(propre)),
+            "titres": len(titres)}
+
+
+def vignette_album(album, inv, selection):
+    """Pochette de l'album en JPEG, dans le dossier donné par l'app. None si aucune."""
+    if not APP:
+        return None
+    for rel in (inv["flac"] + inv["copies"])[:3]:
+        image = jpeg_pochette(os.path.join(album, rel), pochette_titre(album, rel, selection))
+        if image:
+            chemin = os.path.join(APP, hashlib.sha1(image).hexdigest()[:16] + ".jpg")
+            os.makedirs(APP, exist_ok=True)
+            with open(chemin, "wb") as f:
+                f.write(image)
+            return chemin
+    return None
 
 
 def convertir_flac(source, destination, pochette_dossier, genre=None):
@@ -447,13 +602,65 @@ def lancer_conversion(source, destination, pochette, changes):
     return None
 
 
+def codec_audio(fichier):
+    """Codec de la piste audio (« alac », « aac », « mp3 »...). Vide si illisible."""
+    res = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0",
+         "-show_entries", "stream=codec_name", "-of", "default=nw=1:nk=1", fichier],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def copier_titre(source, destination, pochette_dossier, genre=None):
+    """
+    Copie un M4A ou un MP3, sans toucher au son. Le fichier n'est réécrit que
+    pour lui donner un genre, ou une pochette s'il n'en a pas (M4A seulement).
+    Lève RuntimeError si Musique ne peut pas le lire.
+    """
+    codec = codec_audio(source)
+    if codec not in {"alac", "aac", "mp3"}:
+        raise RuntimeError("fichier illisible" if not codec
+                           else "format non lu par Musique ({})".format(codec))
+    if codec == "alac":  # sans perte : un fichier coupé ou abîmé se voit au décodage
+        res = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", source,
+                              "-map", "0:a:0", "-f", "null", "-"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if res.returncode != 0:
+            raise RuntimeError("M4A sans doute abîmé : " + res.stderr.strip())
+
+    m4a = extension(source) == ".m4a"
+    integree = a_pochette_integree(source)
+    ajout = pochette_dossier if m4a and not integree and pochette_dossier else None
+    codec_ajout = codec_image(ajout) if ajout else ""
+    if not genre and not codec_ajout:
+        shutil.copy2(source, destination)
+        return
+
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", source]
+    if codec_ajout:
+        cmd += ["-i", ajout, "-map", "0:a:0", "-map", "1:v:0", "-c:a", "copy"]
+        cmd += (["-c:v", "copy"] if codec_ajout in {"mjpeg", "png"}
+                else ["-c:v", "mjpeg", "-vf", "select=eq(n\\,0)"])
+    else:
+        cmd += ["-map", "0:a:0"] + (["-map", "0:v:0"] if integree else []) + ["-c", "copy"]
+    if codec_ajout or integree:
+        cmd += ["-disposition:v:0", "attached_pic"]
+    cmd += ["-map_metadata", "0"] + (["-metadata", "genre=" + genre] if genre else [])
+    cmd += ["-f", "ipod"] if m4a else ["-id3v2_version", "3", "-f", "mp3"]
+    res = subprocess.run(cmd + [destination], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if res.returncode != 0 or codec_audio(destination) != codec:
+        info("    ⚠ {} non ajouté(e), fichier copié tel quel".format(
+            "genre" if genre else "pochette"))
+        shutil.copy2(source, destination)
+
+
 def traiter_album(album, inv, dossier_travail, genres, copier_extras=True, selection=None):
     """
     Copie la structure de l'album dans dossier_travail, convertit les FLAC,
-    copie MP3 et extras. `genres` : genre à garder par titre (voir genres_choisis).
+    copie M4A, MP3 et extras. `genres` : genre à garder par titre (voir genres_choisis).
     Lève RuntimeError au premier titre en échec.
     """
-    total = len(inv["flac"]) + len(inv["mp3"])
+    total = len(inv["flac"]) + len(inv["copies"])
     n = 0
 
     for rel in inv["flac"]:
@@ -468,12 +675,16 @@ def traiter_album(album, inv, dossier_travail, genres, copier_extras=True, selec
         except RuntimeError as e:
             raise RuntimeError("« {} » : {}".format(rel, e))
 
-    for rel in inv["mp3"]:
+    for rel in inv["copies"]:
         n += 1
-        info("    [{}/{}] Copie MP3  : {}".format(n, total, rel))
+        info("    [{}/{}] Copie : {}".format(n, total, rel))
         dst = os.path.join(dossier_travail, chemin_sortie(rel))
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copy2(os.path.join(album, rel), dst)
+        try:
+            copier_titre(os.path.join(album, rel), dst, pochette_titre(album, rel, selection),
+                         genres.get(rel))
+        except RuntimeError as e:
+            raise RuntimeError("« {} » : {}".format(rel, e))
 
     if not copier_extras:
         return
@@ -698,7 +909,7 @@ def titres_restants(dossier):
     restants = []
     for racine, _, fichiers in os.walk(dossier):
         for f in fichiers:
-            if extension(f) in {".m4a", ".mp3"} and not est_cache(f):
+            if extension(f) in EXT_COPIE and not est_cache(f):
                 restants.append(os.path.join(racine, f))
     return restants
 
@@ -764,7 +975,7 @@ def analyser_arguments():
         epilog="Exemple : flac-to-apple \"/Volumes/Disque/Musique/Mon album\"")
     p.add_argument("chemins", nargs="*", metavar="chemin",
                    help="un ou plusieurs dossiers (album, ou dossier contenant "
-                        "plusieurs albums) ou fichiers FLAC/MP3 (sans chemin : une fenêtre permet de le choisir)")
+                        "plusieurs albums) ou fichiers FLAC/M4A/MP3 (sans chemin : une fenêtre permet de le choisir)")
     p.add_argument("--dry-run", action="store_true",
                    help="affiche ce qui serait fait, sans rien convertir")
     p.add_argument("--dest", help="dossier de destination (par défaut : "
@@ -777,13 +988,16 @@ def analyser_arguments():
     p.add_argument("--pochettes-seules", action="store_true",
                    help="envoie seulement les pochettes en ligne (albums déjà "
                         "importés), sans rien convertir ni importer")
+    p.add_argument("--app", metavar="DOSSIER", help=argparse.SUPPRESS)
     p.add_argument("--version", action="version",
                    version="{} {}".format(NOM_OUTIL, VERSION))
     return p.parse_args()
 
 
 def main():
+    global APP
     args = analyser_arguments()
+    APP = args.app
     entete()
 
     if not args.chemins:
@@ -813,7 +1027,7 @@ def main():
             info("▶ {}".format(nom))
             inv = inventaire_album(album, selection)
             fichiers = [(os.path.join(album, r), pochette_titre(album, r, selection))
-                        for r in inv["flac"] + inv["mp3"]]
+                        for r in inv["flac"] + inv["copies"]]
             if args.dry_run:
                 info("    enverrait la pochette en ligne")
                 continue
@@ -838,8 +1052,8 @@ def main():
     reussis, attentes, echecs, ignores = [], [], [], []
     albums, vides = lister_sources(sources)
     for source in vides:
-        erreur("Aucun fichier FLAC ou MP3 trouvé dans : {}".format(source))
-        echecs.append((os.path.basename(source), "aucun fichier FLAC ou MP3 trouvé"))
+        erreur("Aucun fichier FLAC, M4A ou MP3 trouvé dans : {}".format(source))
+        echecs.append((os.path.basename(source), "aucun fichier FLAC, M4A ou MP3 trouvé"))
     if not albums:
         return 1
 
@@ -869,8 +1083,13 @@ def main():
                     envois = [] if args.dest else envois_en_file(dest, tailles(album, inv))
                     deja = {t for e in envois for t in e["titres"]}
                     reste = dict(inv, flac=[r for r in inv["flac"] if chemin_sortie(r) not in deja],
-                                 mp3=[r for r in inv["mp3"] if chemin_sortie(r) not in deja])
-                    prevus[i] = (envois, reste, genres_choisis(nom, album, reste))
+                                 copies=[r for r in inv["copies"] if chemin_sortie(r) not in deja])
+                    tags_titres = {r: tags(os.path.join(album, r))
+                                   for r in inv["flac"] + inv["copies"]}
+                    vignette = vignette_album(album, inv, selection)
+                    genres, notes = genres_choisis(nom, album, reste, tags_titres, vignette)
+                    fiche = dict(fiche_album(nom, inv, tags_titres, genres), pochette=vignette)
+                    prevus[i] = (envois, reste, genres, fiche, notes)
                 except Exception as e:  # signalé quand vient le tour de l'album
                     prevus[i] = e
             info("")
@@ -880,13 +1099,14 @@ def main():
             inv = inventaire_album(album, selection)
             ignores += [os.path.join(nom, r) for r in inv["ignores"]]
             for r in inv["ignores"]:
-                info("    – ignoré (format non pris en charge) : {}".format(r))
+                info("    – ignoré ({}) : {}".format("déjà là en FLAC" if extension(r) in EXT_COPIE
+                                                   else "format non pris en charge", r))
 
             if args.dry_run:
                 for r in inv["flac"]:
                     info("    convertirait en ALAC : {}".format(r))
-                for r in inv["mp3"]:
-                    info("    copierait (MP3)      : {}".format(r))
+                for r in inv["copies"]:
+                    info("    copierait            : {}".format(r))
                 for r in (inv["extras"] if copier_extras else []):
                     info("    copierait (en plus)  : {}".format(r))
                 info("    → serait déplacé vers : {}\n".format(
@@ -898,19 +1118,20 @@ def main():
             try:
                 if isinstance(prevus[i], Exception):
                     raise prevus[i]
-                envois, reste, genres = prevus[i]
+                envois, reste, genres, fiche, notes = prevus[i]
+                evenement("album", **fiche)
                 if envois:
                     info("    Déjà dans la file de Musique : pas ajouté une 2e fois"
-                         if not reste["flac"] + reste["mp3"] else
+                         if not reste["flac"] + reste["copies"] else
                          "    Une partie est déjà dans la file de Musique : ajout du reste")
-                if reste["flac"] or reste["mp3"]:
+                if reste["flac"] or reste["copies"]:
                     os.makedirs(travail)
                     traiter_album(album, reste, travail, genres, copier_extras, selection)
                     if pochettes:
                         envoyer_pochettes(
                             [(os.path.join(travail, chemin_sortie(r)),
-                              pochette_titre(album, r, selection) if r in reste["mp3"] else None)
-                             for r in reste["flac"] + reste["mp3"]],
+                              pochette_titre(album, r, selection) if r in reste["copies"] else None)
+                             for r in reste["flac"] + reste["copies"]],
                             pochettes)
                     # Album complet : on l'envoie à Musique
                     cible = nom_libre(dest, chemin_visible(nom))
@@ -923,7 +1144,7 @@ def main():
                 if attendre:
                     info("    Attente de l'import par Musique...")
                     sources_titres = {chemin_sortie(r): os.path.join(album, r)
-                                      for r in inv["flac"] + inv["mp3"]}
+                                      for r in inv["flac"] + inv["copies"]}
                     refuses = attendre_import(envois, dest, args.timeout, sources_titres)
                     if refuses:
                         raise RuntimeError("titres refusés par Musique : "
@@ -931,11 +1152,16 @@ def main():
                     info("    ✓ importé dans Musique")
                 extras_envoyes = extras_envoyes or (copier_extras and bool(inv["extras"]))
                 reussis.append(nom)
+                for artiste, genre, choisi in notes:
+                    noter_genre(artiste, genre, choisi=choisi)
+                evenement("importe", **fiche)
             except ImportEnAttente as e:
                 # Déjà dans la file : ce n'est pas un échec, Musique le prendra plus tard
                 info("    … {} : il reste dans la file, Musique l'importera "
                      "une fois ouverte".format(e))
                 attentes.append(nom)
+                for artiste, genre, choisi in notes:
+                    noter_genre(artiste, genre, choisi=choisi)
             except Exception as e:  # un album raté n'arrête pas les autres
                 erreur("Échec de l'album « {} » : {}".format(nom, e))
                 echecs.append((nom, str(e)))
