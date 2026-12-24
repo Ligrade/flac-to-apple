@@ -1,4 +1,6 @@
-// Génère l'icône de l'app (PNG 1024 px) : « FLAC → ALAC » sur fond dégradé.
+// Génère l'icône de l'app (PNG 1024 px) : une onde sonore dont la barre
+// centrale est une flèche vers le bas (le son arrive dans Musique). Sans texte, pour
+// rester lisible en 16 px.
 // Utilisation : swift icone.swift sortie.png
 import AppKit
 
@@ -42,44 +44,31 @@ let lisere = NSBezierPath(roundedRect: cadre.insetBy(dx: 2, dy: 2), xRadius: 183
 lisere.lineWidth = 4
 lisere.stroke()
 
-// --- Texte ---
-func texte(_ s: String, taille: CGFloat, graisse: NSFont.Weight, couleur: NSColor,
-           centreY: CGFloat, approche: CGFloat) {
-    var police = NSFont.systemFont(ofSize: taille, weight: graisse)
-    if let d = police.fontDescriptor.withDesign(.rounded),
-       let p = NSFont(descriptor: d, size: taille) { police = p }
-    let attrs: [NSAttributedString.Key: Any] = [.font: police, .foregroundColor: couleur,
-                                                .kern: approche]
-    let str = NSAttributedString(string: s, attributes: attrs)
-    let t = str.size()
-    // on retire l'approche du dernier caractère pour bien centrer
-    let x = (1024 - (t.width - approche)) / 2
-    str.draw(at: NSPoint(x: x, y: centreY - t.height / 2))
+// --- Symbole ---
+/// Barre verticale de l'onde, aux bouts ronds.
+func barre(x: CGFloat, bas: CGFloat, haut: CGFloat, opacite: CGFloat) {
+    let largeur: CGFloat = 74
+    NSColor.white.withAlphaComponent(opacite).setFill()
+    NSBezierPath(roundedRect: NSRect(x: x - largeur / 2, y: bas, width: largeur, height: haut - bas),
+                 xRadius: largeur / 2, yRadius: largeur / 2).fill()
+}
+for cote: CGFloat in [-1, 1] {
+    barre(x: 512 + cote * 242, bas: 520, haut: 680, opacite: 0.72)
+    barre(x: 512 + cote * 122, bas: 486, haut: 748, opacite: 0.88)
 }
 
-// « FLAC » : source, discret
-texte("FLAC", taille: 128, graisse: .semibold,
-      couleur: NSColor.white.withAlphaComponent(0.78), centreY: 700, approche: 22)
-
-// Flèche vers le bas (SF Symbol)
-let conf = NSImage.SymbolConfiguration(pointSize: 96, weight: .semibold)
-    .applying(.init(paletteColors: [NSColor.white.withAlphaComponent(0.9)]))
-if let fleche = NSImage(systemSymbolName: "arrow.down", accessibilityDescription: nil)?
-    .withSymbolConfiguration(conf) {
-    let s = fleche.size
-    fleche.draw(in: NSRect(x: (1024 - s.width) / 2, y: 548 - s.height / 2,
-                           width: s.width, height: s.height))
-}
-
-// « ALAC » : résultat, en grand
-ctx.saveGState()
-let ombreTexte = NSShadow()
-ombreTexte.shadowColor = NSColor.black.withAlphaComponent(0.22)
-ombreTexte.shadowBlurRadius = 18
-ombreTexte.shadowOffset = NSSize(width: 0, height: -6)
-ombreTexte.set()
-texte("ALAC", taille: 205, graisse: .heavy, couleur: .white, centreY: 340, approche: 2)
-ctx.restoreGState()
+// Barre centrale : la flèche, d'un seul tracé
+let fleche = NSBezierPath()
+fleche.lineWidth = 84
+fleche.lineCapStyle = .round
+fleche.lineJoinStyle = .round
+fleche.move(to: NSPoint(x: 512, y: 776))
+fleche.line(to: NSPoint(x: 512, y: 268))
+fleche.move(to: NSPoint(x: 374, y: 406))
+fleche.line(to: NSPoint(x: 512, y: 268))
+fleche.line(to: NSPoint(x: 650, y: 406))
+NSColor.white.setStroke()
+fleche.stroke()
 
 image.unlockFocus()
 let rep = NSBitmapImageRep(data: image.tiffRepresentation!)!

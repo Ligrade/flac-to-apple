@@ -29,7 +29,7 @@ import unicodedata
 import urllib.request
 
 NOM_OUTIL = "FLAC to AppleMusic"
-VERSION = "0.2.1"
+VERSION = "0.3"
 
 # Extensions reconnues
 EXT_FLAC = {".flac"}
@@ -43,6 +43,9 @@ NOMS_POCHETTE = ["cover", "folder", "front", "album", "albumart", "artwork"]
 
 # Pochettes en ligne (pour MusicRPC) : {"url": "...", "cle": "..."}, hors du dépôt
 CONFIG_POCHETTES = os.path.expanduser("~/.config/flac-to-apple/pochettes.json")
+
+# Albums envoyés à Musique et pas encore tous importés (voir noter_envoi)
+FICHIER_ENVOIS = os.path.expanduser("~/.config/flac-to-apple/file-musique.json")
 
 # Dossier d'ajout automatique de Musique (le nom réel varie selon les Mac :
 # « Media » ou « Media.localized », d'où le motif glob)
@@ -95,8 +98,28 @@ def trouver_dossier_ajout_auto():
 # ---------------------------------------------------------------------------
 
 def est_cache(nom):
-    """Fichiers système à ignorer (.DS_Store, ._fichier AppleDouble, etc.)."""
-    return nom.startswith(".")
+    """
+    Fichiers système à ignorer (.DS_Store, .Trashes, ._fichier AppleDouble...).
+    « ...And Justice for All » ou « .38 Special » sont de vrais noms.
+    """
+    return re.match(r"\.[^\W\d]", nom) is not None
+
+
+def chemin_visible(rel):
+    """Un nom qui commence par un point est caché par macOS : on le préfixe d'un « _ »."""
+    return os.sep.join("_" + p if p.startswith(".") else p for p in rel.split(os.sep))
+
+
+def chemin_sortie(rel):
+    """Chemin relatif du fichier produit pour un fichier de l'album."""
+    if extension(rel) in EXT_FLAC:
+        rel = os.path.splitext(rel)[0] + ".m4a"
+    return chemin_visible(rel)
+
+
+def est_disque(nom):
+    """Sous-dossier d'un album en plusieurs disques : CD1, Disc 2, Disque 1 - Live, Bonus."""
+    return re.match(r"(cd|dis[ck]|disque)[\s._-]*\d+|bonus\b", nom, re.IGNORECASE) is not None
 
 
 def extension(nom):
@@ -117,9 +140,9 @@ def contient_audio(dossier, recursif):
 
 def lister_albums(chemin):
     """
-    Si le dossier contient directement des titres, c'est un album (avec ses
-    éventuels sous-dossiers CD1, CD2...). Sinon, chaque sous-dossier qui
-    contient des titres est un album.
+    Si le dossier contient directement des titres, ou seulement des disques
+    (CD1, CD2...), c'est un album. Sinon, chaque sous-dossier qui contient des
+    titres est un album.
     """
     if contient_audio(chemin, recursif=False):
         return [chemin]
@@ -128,35 +151,80 @@ def lister_albums(chemin):
         sous = os.path.join(chemin, nom)
         if os.path.isdir(sous) and not est_cache(nom) and contient_audio(sous, True):
             albums.append(sous)
+    if albums and all(est_disque(os.path.basename(a)) for a in albums):
+        return [chemin]
     return albums
 
 
-def inventaire_album(album):
+def lister_sources(sources):
     """
-    Classe les fichiers d'un album. Renvoie un dict de listes de chemins
-    relatifs : flac, mp3, ignores (audio non pris en charge), extras.
+    Albums à traiter pour les dossiers et fichiers demandés. Renvoie une liste
+    de (nom, dossier, sélection) et la liste des sources sans titre. Sélection :
+    None pour tout le dossier, sinon les seuls fichiers demandés.
     """
+    albums, vides, fichiers = [], [], {}
+    dossiers = [s for s in sources if os.path.isdir(s)]
+    # Un dossier déjà compris dans un autre (Album et Album/CD1) n'est pas repris
+    dossiers = [d for d in dossiers if not any(d.startswith(p + os.sep) for p in dossiers)]
+    for source in dossiers:
+        trouves = lister_albums(source)
+        albums += [(os.path.basename(a), a, None) for a in trouves
+                   if (os.path.basename(a), a, None) not in albums]
+        if not trouves:
+            vides.append(source)
+    for source in sources:
+        # Un fichier déjà compris dans un dossier demandé non plus
+        if os.path.isdir(source) or any(source.startswith(d + os.sep) for d in dossiers):
+            continue
+        fichiers.setdefault(os.path.dirname(source), []).append(os.path.basename(source))
+    for dossier, noms in fichiers.items():
+        if not any(extension(n) in EXT_FLAC | EXT_MP3 for n in noms):
+            vides += [os.path.join(dossier, n) for n in noms]
+            continue
+        nom = os.path.splitext(noms[0])[0] if len(noms) == 1 else os.path.basename(dossier)
+        albums.append((nom, dossier, sorted(noms)))
+    return albums, vides
+
+
+def inventaire_album(album, selection=None):
+    """
+    Classe les fichiers d'un album (ou la seule sélection). Renvoie un dict de
+    listes de chemins relatifs : flac, mp3, ignores (audio non pris en charge),
+    extras.
+    """
+    if selection is not None:
+        chemins = selection
+    else:
+        chemins = []
+        for racine, sous_dossiers, fichiers in os.walk(album):
+            sous_dossiers[:] = sorted(d for d in sous_dossiers if not est_cache(d))
+            chemins += [os.path.relpath(os.path.join(racine, f), album)
+                        for f in sorted(fichiers) if not est_cache(f)]
     inv = {"flac": [], "mp3": [], "ignores": [], "extras": []}
-    for racine, sous_dossiers, fichiers in os.walk(album):
-        sous_dossiers[:] = sorted(d for d in sous_dossiers if not est_cache(d))
-        for f in sorted(fichiers):
-            if est_cache(f):
-                continue
-            rel = os.path.relpath(os.path.join(racine, f), album)
-            ext = extension(f)
-            if ext in EXT_FLAC:
-                inv["flac"].append(rel)
-            elif ext in EXT_MP3:
-                inv["mp3"].append(rel)
-            elif ext in EXT_AUDIO_IGNORE:
-                inv["ignores"].append(rel)
-            else:
-                inv["extras"].append(rel)
+    for rel in chemins:
+        ext = extension(rel)
+        if ext in EXT_FLAC:
+            inv["flac"].append(rel)
+        elif ext in EXT_MP3:
+            inv["mp3"].append(rel)
+        elif ext in EXT_AUDIO_IGNORE:
+            inv["ignores"].append(rel)
+        else:
+            inv["extras"].append(rel)
     return inv
 
 
-def trouver_pochette(dossier):
-    """Cherche une pochette séparée (cover.jpg, folder.png...) dans un dossier."""
+def tailles(album, inv):
+    """{chemin produit: taille du fichier d'origine} pour les titres d'un album."""
+    return {chemin_sortie(r): os.path.getsize(os.path.join(album, r))
+            for r in inv["flac"] + inv["mp3"]}
+
+
+def trouver_pochette(dossier, noms_connus=False):
+    """
+    Cherche une pochette séparée (cover.jpg, folder.png...) dans un dossier.
+    `noms_connus` : ne pas se contenter d'une image au nom quelconque.
+    """
     try:
         fichiers = [f for f in os.listdir(dossier) if not est_cache(f)]
     except OSError:
@@ -168,9 +236,23 @@ def trouver_pochette(dossier):
             if os.path.splitext(f)[0].lower() == prefere:
                 return os.path.join(dossier, f)
     # 2) sinon, s'il n'y a qu'une seule image, on la prend
-    if len(images) == 1:
+    if len(images) == 1 and not noms_connus:
         return os.path.join(dossier, images[0])
     return None
+
+
+def pochette_titre(album, rel, selection=None):
+    """
+    Pochette séparée d'un titre : celle de son dossier, sinon, pour un disque
+    (CD1, CD2...), celle du dossier au-dessus. Pour des fichiers choisis un par
+    un (dans Téléchargements par exemple), seuls les noms connus comptent.
+    """
+    dossier = os.path.dirname(rel)
+    while True:
+        trouvee = trouver_pochette(os.path.join(album, dossier), selection is not None)
+        if trouvee or not est_disque(os.path.basename(dossier)):
+            return trouvee
+        dossier = os.path.dirname(dossier)
 
 
 # ---------------------------------------------------------------------------
@@ -186,13 +268,100 @@ def a_pochette_integree(fichier):
     return res.returncode == 0 and res.stdout.strip() != ""
 
 
-def genres_album(album, inv):
-    """Genres du premier titre de l'album : « Gothic Rock;Deathrock » → ['Gothic Rock', 'Deathrock']."""
+def codec_image(fichier):
+    """Vrai format d'une image (ou de la pochette d'un FLAC), sans se fier à l'extension."""
+    res = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=codec_name", "-of", "default=nw=1:nk=1", fichier],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def duree_flac(fichier):
+    """Durée annoncée par l'en-tête du FLAC, en secondes. None si elle n'y est pas."""
+    with open(fichier, "rb") as f:
+        debut = f.read(10)
+        # Certains FLAC commencent par un tag ID3v2 : on le saute
+        saut = 0
+        if len(debut) == 10 and debut[:3] == b"ID3":
+            saut = 10 + (debut[6] << 21 | debut[7] << 14 | debut[8] << 7 | debut[9])
+        f.seek(saut)
+        bloc = f.read(26)
+    if len(bloc) < 26 or bloc[:4] != b"fLaC":
+        return None
+    # 64 bits : fréquence (20), canaux (3), bits (5), nombre d'échantillons (36)
+    champs = int.from_bytes(bloc[18:26], "big")
+    frequence, echantillons = champs >> 44, champs & ((1 << 36) - 1)
+    return echantillons / frequence if frequence and echantillons else None
+
+
+def duree_audio(fichier):
+    """Durée de la piste audio d'un fichier converti, en secondes. None si inconnue."""
+    res = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0",
+         "-show_entries", "stream=duration", "-of", "default=nw=1:nk=1", fichier],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        return float(res.stdout.strip())
+    except ValueError:
+        return None
+
+
+def separer_genres(brut):
+    """
+    « Gothic Rock;Deathrock » → deux genres. La virgule sépare aussi, sauf dans
+    un genre qui en contient : « Folk, World, & Country » (Discogs).
+    """
+    genres = []
+    for bout in re.split(r"[;|]", brut):
+        parts = re.findall(r"\s*Folk, World,? & Country|[^,]+", bout, re.IGNORECASE)
+        if any(re.match(r"\s*(&|and\s)", p) for p in parts):
+            parts = [bout]  # « A, B, & C » : une énumération, donc un seul genre
+        genres += [p.strip() for p in parts if p.strip()]
+    return list(dict.fromkeys(genres))
+
+
+def numeros_avec_total(t):
+    """
+    Piste et disque avec leur total (« 3/12 »), quand le FLAC le range dans un
+    tag à part, que ffmpeg ne reprend pas. Renvoie {"track": ..., "disc": ...}.
+    """
+    numeros = {}
+    for champ, noms in (("track", ("tracktotal", "totaltracks")),
+                        ("disc", ("disctotal", "totaldiscs"))):
+        numero = t.get(champ, "").strip()
+        total = next((t[n].strip() for n in noms if t.get(n, "").strip()), "")
+        if re.fullmatch(r"[0-9]+", numero) and re.fullmatch(r"[0-9]+", total):
+            numeros[champ] = "{}/{}".format(numero, total)
+    return numeros
+
+
+def genres_choisis(nom, album, inv):
+    """
+    Genre à garder pour chaque FLAC : {chemin relatif: genre}. Le choix se fait
+    album par album (d'après les tags) : un dossier d'artiste peut en contenir
+    plusieurs, et le genre de l'un ne doit pas remplacer celui de l'autre.
+    """
+    groupes = {}
     for rel in inv["flac"]:
-        brut = tags(os.path.join(album, rel)).get("genre", "")
-        genres = [g.strip() for g in re.split(r"[;,|]", brut) if g.strip()]
-        return list(dict.fromkeys(genres))
-    return []
+        t = tags(os.path.join(album, rel))
+        titre = t.get("album", "").strip()
+        artiste = (t.get("album_artist") or t.get("albumartist") or "").strip()
+        cle = (titre.lower(), artiste.lower()) if titre else os.path.dirname(rel)
+        if cle not in groupes:
+            genres = separer_genres(t.get("genre", ""))  # ceux du premier titre
+            groupes[cle] = (titre or os.path.dirname(rel) or nom,
+                            genres, [])
+        groupes[cle][2].append(rel)
+
+    choix = {}
+    for titre, genres, titres in groupes.values():
+        affiche = titre if len(groupes) > 1 else nom
+        genre = choisir_genre(affiche, genres)
+        if genre:
+            info("    Genre gardé pour « {} » : {}".format(affiche, genre))
+            choix.update((rel, genre) for rel in titres)
+    return choix
 
 
 def choisir_genre(nom_album, genres):
@@ -217,42 +386,72 @@ def choisir_genre(nom_album, genres):
 def convertir_flac(source, destination, pochette_dossier, genre=None):
     """
     Convertit un FLAC en ALAC (.m4a) en gardant les métadonnées et la
-    pochette. Lève RuntimeError en cas d'échec.
+    pochette. Une pochette inutilisable est laissée de côté : elle ne fait pas
+    échouer le titre. Lève RuntimeError si le son n'est pas converti en entier.
     """
-    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-           "-i", source]
+    # Pochettes possibles, dans l'ordre : celle du FLAC, celle du dossier, aucune
+    essais = [p for p in (source, pochette_dossier) if p and codec_image(p)] + [None]
+    changes = numeros_avec_total(tags(source))
+    if genre:
+        changes["genre"] = genre  # un seul genre, choisi
+    for pochette in essais:
+        echec = lancer_conversion(source, destination, pochette, changes)
+        if not echec:
+            break
+    if echec:
+        raise RuntimeError("conversion impossible, FLAC sans doute abîmé : " + echec)
+    if pochette is None and (len(essais) > 1 or pochette_dossier):
+        info("    ⚠ pochette illisible, titre converti sans elle")
 
-    if a_pochette_integree(source):
-        # Pochette déjà dans le FLAC : on garde la première image
-        cmd += ["-map", "0:a:0", "-map", "0:v:0", "-c:v", "copy"]
-    elif pochette_dossier:
-        # Pochette séparée : on l'ajoute comme 2e entrée
-        cmd += ["-i", pochette_dossier, "-map", "0:a:0", "-map", "1:v:0"]
-        if extension(pochette_dossier) in {".jpg", ".jpeg", ".png"}:
-            cmd += ["-c:v", "copy"]
-        else:
-            cmd += ["-c:v", "mjpeg"]  # webp, bmp... → JPEG
+    # ffmpeg peut s'arrêter sans erreur sur un FLAC coupé : on compare les durées
+    attendue, obtenue = duree_flac(source), duree_audio(destination)
+    if obtenue is None:
+        raise RuntimeError("fichier converti illisible")
+    if attendue is not None and abs(attendue - obtenue) > 0.01:
+        raise RuntimeError("FLAC incomplet ou abîmé ({:.1f} s lues sur {:.1f} s)"
+                           .format(obtenue, attendue))
+
+
+def lancer_conversion(source, destination, pochette, changes):
+    """
+    Lance ffmpeg. `pochette` : source, une image, ou None. `changes` : tags qui
+    remplacent ceux du FLAC. Renvoie l'erreur, ou None.
+    """
+    # -xerror : une erreur de lecture arrête tout, au lieu de sauter un bout de son
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
+           "-y", "-i", source]
+
+    if pochette == source:
+        cmd += ["-map", "0:a:0", "-map", "0:v:0"]  # première image du FLAC
+    elif pochette:
+        cmd += ["-i", pochette, "-map", "0:a:0", "-map", "1:v:0"]
     else:
         cmd += ["-map", "0:a:0"]
 
-    if "-c:v" in cmd:
+    if pochette:
+        # JPEG et PNG tels quels, le reste (webp, bmp...) → JPEG
+        copie = codec_image(pochette) in {"mjpeg", "png"}
+        # (1re image d'un gif animé ; pas de -frames:v 1, qui couperait aussi le son)
+        cmd += ["-c:v", "copy"] if copie else ["-c:v", "mjpeg", "-vf", "select=eq(n\\,0)"]
         cmd += ["-disposition:v:0", "attached_pic"]  # l'image = pochette
     cmd += ["-c:a", "alac",                   # encodage sans perte Apple
             "-map_metadata", "0"]             # tags du FLAC (titre, artiste...)
-    if genre:
-        cmd += ["-metadata", "genre=" + genre]  # un seul genre, choisi
+    for champ, valeur in changes.items():
+        cmd += ["-metadata", "{}={}".format(champ, valeur)]
     cmd += ["-f", "ipod", destination]
 
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          text=True)
     if res.returncode != 0 or not os.path.isfile(destination):
-        raise RuntimeError(res.stderr.strip() or "ffmpeg a échoué")
+        return res.stderr.strip() or "ffmpeg a échoué"
+    return None
 
 
-def traiter_album(album, inv, dossier_travail, genre=None, copier_extras=True):
+def traiter_album(album, inv, dossier_travail, genres, copier_extras=True, selection=None):
     """
     Copie la structure de l'album dans dossier_travail, convertit les FLAC,
-    copie MP3 et extras. Lève RuntimeError au premier titre en échec.
+    copie MP3 et extras. `genres` : genre à garder par titre (voir genres_choisis).
+    Lève RuntimeError au premier titre en échec.
     """
     total = len(inv["flac"]) + len(inv["mp3"])
     n = 0
@@ -260,25 +459,26 @@ def traiter_album(album, inv, dossier_travail, genre=None, copier_extras=True):
     for rel in inv["flac"]:
         n += 1
         src = os.path.join(album, rel)
-        dst = os.path.join(dossier_travail, os.path.splitext(rel)[0] + ".m4a")
+        dst = os.path.join(dossier_travail, chemin_sortie(rel))
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         info("    [{}/{}] Conversion : {}".format(n, total, rel))
         try:
-            convertir_flac(src, dst, trouver_pochette(os.path.dirname(src)), genre)
+            convertir_flac(src, dst, pochette_titre(album, rel, selection),
+                           genres.get(rel))
         except RuntimeError as e:
             raise RuntimeError("« {} » : {}".format(rel, e))
 
     for rel in inv["mp3"]:
         n += 1
         info("    [{}/{}] Copie MP3  : {}".format(n, total, rel))
-        dst = os.path.join(dossier_travail, rel)
+        dst = os.path.join(dossier_travail, chemin_sortie(rel))
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copy2(os.path.join(album, rel), dst)
 
     if not copier_extras:
         return
     for rel in inv["extras"]:
-        dst = os.path.join(dossier_travail, rel)
+        dst = os.path.join(dossier_travail, chemin_visible(rel))
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copy2(os.path.join(album, rel), dst)
     if inv["extras"]:
@@ -368,10 +568,10 @@ def envoyer_pochettes(fichiers, conf):
         cles = [c for c in cles_fichier(fichier) if c not in vues]
         if not cles:
             continue
-        vues.update(cles)
         image = jpeg_pochette(fichier, pochette_dossier)
         if not image:
-            continue
+            continue  # un autre titre de l'album en a peut-être une
+        vues.update(cles)
         for cle in cles:
             if envoyer_pochette(cle, image, conf):
                 envoyees += 1
@@ -407,6 +607,84 @@ def nom_libre(dossier_parent, nom):
     return cible
 
 
+class ImportEnAttente(Exception):
+    """L'album est dans la file de Musique, mais pas encore importé."""
+
+
+def meme_titre(a, b):
+    """Vrai si deux fichiers ont les mêmes titre, artiste et album (ou si `a` n'en a aucun)."""
+    ta, tb = ([t.get(c, "").strip() for c in ("title", "artist", "album")]
+              for t in (tags(a), tags(b)))
+    return ta == tb or not any(ta)
+
+
+def lire_envois():
+    """
+    Envois notés par noter_envoi : {dossier: {"ino", "titres", "refus"}}. Une
+    entrée abîmée est ignorée, sans gêner les autres.
+    """
+    try:
+        with open(FICHIER_ENVOIS, encoding="utf-8") as f:
+            envois = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(envois, dict):
+        return {}
+    return {c: e for c, e in envois.items()
+            if isinstance(e, dict) and isinstance(e.get("ino"), int)
+            and isinstance(e.get("titres"), dict) and isinstance(e.get("refus"), list)
+            and all(isinstance(r, list) and len(r) == 2 for r in e["refus"])}
+
+
+def noter_envoi(cible, titres, refus):
+    """
+    Note un album envoyé en entier à Musique : ses titres ({chemin: taille du
+    fichier d'origine}) et les refus déjà présents. Au prochain lancement, on
+    sait ainsi exactement ce qui est dans la file. Renvoie l'envoi noté.
+    """
+    try:
+        ino = os.stat(cible).st_ino
+    except OSError:
+        ino = 0  # Musique a déjà tout pris
+    envoi = {"ino": ino, "titres": titres, "refus": sorted(refus)}
+    envois = {c: e for c, e in lire_envois().items() if os.path.isdir(c)}
+    envois[cible] = envoi
+    try:
+        os.makedirs(os.path.dirname(FICHIER_ENVOIS), exist_ok=True)
+        with open(FICHIER_ENVOIS + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(envois, f, ensure_ascii=False)
+        os.replace(FICHIER_ENVOIS + ".tmp", FICHIER_ENVOIS)
+    except OSError as e:
+        info("    ⚠ envoi non noté ({}) : ne relancez pas cet album avant son import".format(e))
+    return dict(envoi, cible=cible)
+
+
+def envois_en_file(dossier_ajout, titres):
+    """
+    Envois précédents encore dans la file de Musique (arrêt, ou import trop
+    long) qui contiennent des titres de cet album. Compare aussi les tailles :
+    deux albums peuvent avoir les mêmes noms de fichiers (« CD1/01 »).
+    """
+    trouves = []
+    for cible, envoi in lire_envois().items():
+        if (os.path.dirname(cible) != dossier_ajout or not titres_restants(cible)
+                or os.stat(cible).st_ino != envoi["ino"]):
+            continue
+        communs = [t for t in titres if t in envoi["titres"]]
+        if communs and all(titres[t] == envoi["titres"][t] for t in communs):
+            trouves.append(dict(envoi, cible=cible))
+    return trouves
+
+
+def envoyer_album(travail, cible):
+    """Déplace l'album terminé. S'il est arrêté en route, ne laisse pas un bout d'album."""
+    try:
+        shutil.move(travail, cible)
+    except BaseException:  # Ctrl-C compris ; `cible` n'existait pas avant (nom_libre)
+        shutil.rmtree(cible, ignore_errors=True)
+        raise
+
+
 def lancer_musique():
     """Musique n'importe que si l'app est ouverte : on la lance en fond."""
     if subprocess.run(["pgrep", "-x", "Music"],
@@ -416,35 +694,52 @@ def lancer_musique():
 
 
 def titres_restants(dossier):
-    """Liste les fichiers audio encore présents (pas encore importés)."""
+    """Chemins des fichiers audio encore présents (pas encore importés)."""
     restants = []
     for racine, _, fichiers in os.walk(dossier):
         for f in fichiers:
             if extension(f) in {".m4a", ".mp3"} and not est_cache(f):
-                restants.append(f)
+                restants.append(os.path.join(racine, f))
     return restants
 
 
-def attendre_import(dossier_album, dossier_ajout, delai):
+def titres_refuses(dossier_ajout):
+    """Titres rangés par Musique dans « Not Added » : {(chemin, n° de fichier)}."""
+    return {(f, os.stat(f).st_ino)
+            for not_added in glob.glob(os.path.join(glob.escape(dossier_ajout), "Not Added*"))
+            for f in titres_restants(not_added)}
+
+
+def nom_refuse(refuse, titre):
+    """Vrai si le fichier refusé vient de ce titre, même numéroté (« 02 1.m4a »)."""
+    base, ext = os.path.splitext(os.path.basename(refuse))
+    return os.path.basename(titre) in (base + ext, re.sub(r" \d+$", "", base) + ext)
+
+
+def attendre_import(envois, dossier_ajout, delai, sources):
     """
-    Attend que Musique ait pris tous les titres du dossier. Les fichiers en
+    Attend que Musique ait pris tous les titres des envois. Les fichiers en
     plus (images, PDF...) ne sont pas importés : Musique les range dans
-    « Not Added ». Renvoie la liste des titres refusés par Musique.
+    « Not Added ». `sources` : {chemin produit: fichier d'origine}. Renvoie la
+    liste des titres refusés depuis l'envoi. Lève ImportEnAttente si le délai
+    est dépassé.
     """
-    noms_titres = set(titres_restants(dossier_album))
     lancer_musique()
     debut = time.time()
-    while titres_restants(dossier_album):
+    while any(titres_restants(e["cible"]) for e in envois):
         if time.time() - debut > delai:
-            raise RuntimeError("Musique n'a pas importé l'album en {} s "
-                               "(l'app est-elle ouverte ?)".format(delai))
+            raise ImportEnAttente("pas encore importé après {} s".format(delai))
         time.sleep(2)
     # Titres refusés : Musique les a mis dans « Not Added »
-    refuses = []
-    for not_added in glob.glob(os.path.join(dossier_ajout, "Not Added*")):
-        for racine, _, fichiers in os.walk(not_added):
-            refuses += [f for f in fichiers if f in noms_titres]
-    return refuses
+    refuses = set()
+    for envoi in envois:
+        anciens = {tuple(r) for r in envoi["refus"]}
+        for f, _ in titres_refuses(dossier_ajout) - anciens:
+            refuses.update(t for t, source in sources.items()
+                           if t in envoi["titres"]
+                           and nom_refuse(f, t)
+                           and meme_titre(f, source))
+    return sorted(refuses)
 
 
 # ---------------------------------------------------------------------------
@@ -467,9 +762,9 @@ def analyser_arguments():
                     "ajoute à l'app Musique d'Apple. Les fichiers d'origine "
                     "ne sont jamais modifiés.".format(NOM_OUTIL),
         epilog="Exemple : flac-to-apple \"/Volumes/Disque/Musique/Mon album\"")
-    p.add_argument("chemin", nargs="?",
-                   help="dossier d'un album, ou dossier contenant plusieurs "
-                        "albums (sans chemin : une fenêtre permet de le choisir)")
+    p.add_argument("chemins", nargs="*", metavar="chemin",
+                   help="un ou plusieurs dossiers (album, ou dossier contenant "
+                        "plusieurs albums) ou fichiers FLAC/MP3 (sans chemin : une fenêtre permet de le choisir)")
     p.add_argument("--dry-run", action="store_true",
                    help="affiche ce qui serait fait, sans rien convertir")
     p.add_argument("--dest", help="dossier de destination (par défaut : "
@@ -491,16 +786,19 @@ def main():
     args = analyser_arguments()
     entete()
 
-    if not args.chemin:
-        args.chemin = choisir_dossier()
-        if not args.chemin:
+    if not args.chemins:
+        choisi = choisir_dossier()
+        if not choisi:
             erreur("Aucun dossier choisi.")
             return 2
+        args.chemins = [choisi]
 
-    source = os.path.abspath(os.path.expanduser(args.chemin))
-    if not os.path.isdir(source):
-        erreur("Dossier introuvable : {}".format(source))
-        return 2
+    # Sans doublons
+    sources = list(dict.fromkeys(os.path.abspath(os.path.expanduser(c)) for c in args.chemins))
+    for source in sources:
+        if not os.path.exists(source):
+            erreur("Dossier ou fichier introuvable : {}".format(source))
+            return 2
 
     if not verifier_ffmpeg() and not args.dry_run:
         return 2
@@ -510,16 +808,16 @@ def main():
         if not pochettes:
             erreur("Pochettes en ligne non configurées ({}).".format(CONFIG_POCHETTES))
             return 2
-        albums = lister_albums(source)
-        for album in albums:
-            info("▶ {}".format(os.path.basename(album.rstrip(os.sep))))
-            inv = inventaire_album(album)
-            fichiers = [os.path.join(album, r) for r in inv["flac"] + inv["mp3"]]
+        albums, _ = lister_sources(sources)
+        for nom, album, selection in albums:
+            info("▶ {}".format(nom))
+            inv = inventaire_album(album, selection)
+            fichiers = [(os.path.join(album, r), pochette_titre(album, r, selection))
+                        for r in inv["flac"] + inv["mp3"]]
             if args.dry_run:
                 info("    enverrait la pochette en ligne")
                 continue
-            envoyer_pochettes([(f, trouver_pochette(os.path.dirname(f))) for f in fichiers],
-                              pochettes)
+            envoyer_pochettes(fichiers, pochettes)
         return 0 if albums else 1
 
     # Destination : --dest ou le dossier d'ajout automatique de Musique
@@ -537,17 +835,20 @@ def main():
                   "avec --dest.", file=sys.stderr)
             return 2
 
-    albums = lister_albums(source)
-    if not albums:
+    reussis, attentes, echecs, ignores = [], [], [], []
+    albums, vides = lister_sources(sources)
+    for source in vides:
         erreur("Aucun fichier FLAC ou MP3 trouvé dans : {}".format(source))
+        echecs.append((os.path.basename(source), "aucun fichier FLAC ou MP3 trouvé"))
+    if not albums:
         return 1
 
-    info("Source      : {}".format(source))
+    for source in sources:
+        info("Source      : {}".format(source))
     info("Destination : {}".format(dest))
     info("Albums      : {}{}\n".format(len(albums),
                                        "  (simulation --dry-run)" if args.dry_run else ""))
 
-    reussis, echecs, ignores = [], [], []
     extras_envoyes = False
     # Musique n'importe pas les fichiers en plus (images, PDF...) : il les
     # entasse dans « Not Added ». On ne les copie donc que vers --dest.
@@ -556,10 +857,27 @@ def main():
     # Un seul dossier temporaire pour toute la session, supprimé à la fin
     dossier_temp = None if args.dry_run else tempfile.mkdtemp(prefix="flac-to-apple-")
     try:
-        for i, album in enumerate(albums, 1):
-            nom = os.path.basename(album.rstrip(os.sep))
+        # Les choix de genre se font tous au début : ensuite, plus aucune fenêtre
+        # ne bloque la conversion. {n° d'album: (envois en file, reste à faire,
+        # genres) ou erreur}
+        prevus = {}
+        if not args.dry_run:
+            info("Préparation : lecture des tags...")
+            for i, (nom, album, selection) in enumerate(albums, 1):
+                try:
+                    inv = inventaire_album(album, selection)
+                    envois = [] if args.dest else envois_en_file(dest, tailles(album, inv))
+                    deja = {t for e in envois for t in e["titres"]}
+                    reste = dict(inv, flac=[r for r in inv["flac"] if chemin_sortie(r) not in deja],
+                                 mp3=[r for r in inv["mp3"] if chemin_sortie(r) not in deja])
+                    prevus[i] = (envois, reste, genres_choisis(nom, album, reste))
+                except Exception as e:  # signalé quand vient le tour de l'album
+                    prevus[i] = e
+            info("")
+
+        for i, (nom, album, selection) in enumerate(albums, 1):
             info("▶ Album {}/{} : {}".format(i, len(albums), nom))
-            inv = inventaire_album(album)
+            inv = inventaire_album(album, selection)
             ignores += [os.path.join(nom, r) for r in inv["ignores"]]
             for r in inv["ignores"]:
                 info("    – ignoré (format non pris en charge) : {}".format(r))
@@ -572,37 +890,52 @@ def main():
                 for r in (inv["extras"] if copier_extras else []):
                     info("    copierait (en plus)  : {}".format(r))
                 info("    → serait déplacé vers : {}\n".format(
-                    os.path.join(dest, nom)))
+                    os.path.join(dest, chemin_visible(nom))))
                 reussis.append(nom)
                 continue
 
-            travail = os.path.join(dossier_temp, nom)
+            travail = os.path.join(dossier_temp, chemin_visible(nom))
             try:
-                os.makedirs(travail)
-                genre = choisir_genre(nom, genres_album(album, inv))
-                if genre:
-                    info("    Genre gardé : {}".format(genre))
-                traiter_album(album, inv, travail, genre, copier_extras)
-                if pochettes:
-                    envoyer_pochettes(
-                        [(os.path.join(travail, os.path.splitext(r)[0] + ".m4a"), None)
-                         for r in inv["flac"]]
-                        + [(os.path.join(travail, r), trouver_pochette(os.path.dirname(os.path.join(album, r))))
-                           for r in inv["mp3"]],
-                        pochettes)
-                # Album complet : on l'envoie à Musique
-                cible = nom_libre(dest, nom)
-                shutil.move(travail, cible)
-                info("    → envoyé vers {}".format(cible))
+                if isinstance(prevus[i], Exception):
+                    raise prevus[i]
+                envois, reste, genres = prevus[i]
+                if envois:
+                    info("    Déjà dans la file de Musique : pas ajouté une 2e fois"
+                         if not reste["flac"] + reste["mp3"] else
+                         "    Une partie est déjà dans la file de Musique : ajout du reste")
+                if reste["flac"] or reste["mp3"]:
+                    os.makedirs(travail)
+                    traiter_album(album, reste, travail, genres, copier_extras, selection)
+                    if pochettes:
+                        envoyer_pochettes(
+                            [(os.path.join(travail, chemin_sortie(r)),
+                              pochette_titre(album, r, selection) if r in reste["mp3"] else None)
+                             for r in reste["flac"] + reste["mp3"]],
+                            pochettes)
+                    # Album complet : on l'envoie à Musique
+                    cible = nom_libre(dest, chemin_visible(nom))
+                    refus = set() if args.dest else titres_refuses(dest)
+                    titres = tailles(album, reste)
+                    envoyer_album(travail, cible)
+                    if not args.dest:
+                        envois.append(noter_envoi(cible, titres, refus))
+                    info("    → envoyé vers {}".format(cible))
                 if attendre:
                     info("    Attente de l'import par Musique...")
-                    refuses = attendre_import(cible, dest, args.timeout)
+                    sources_titres = {chemin_sortie(r): os.path.join(album, r)
+                                      for r in inv["flac"] + inv["mp3"]}
+                    refuses = attendre_import(envois, dest, args.timeout, sources_titres)
                     if refuses:
                         raise RuntimeError("titres refusés par Musique : "
                                            + ", ".join(refuses))
                     info("    ✓ importé dans Musique")
                 extras_envoyes = extras_envoyes or (copier_extras and bool(inv["extras"]))
                 reussis.append(nom)
+            except ImportEnAttente as e:
+                # Déjà dans la file : ce n'est pas un échec, Musique le prendra plus tard
+                info("    … {} : il reste dans la file, Musique l'importera "
+                     "une fois ouverte".format(e))
+                attentes.append(nom)
             except Exception as e:  # un album raté n'arrête pas les autres
                 erreur("Échec de l'album « {} » : {}".format(nom, e))
                 echecs.append((nom, str(e)))
@@ -625,6 +958,10 @@ def main():
     print("  {} : {}".format("Albums à traiter" if args.dry_run else "Albums réussis ", len(reussis)))
     for n in reussis:
         print("    ✓ " + n)
+    if attentes:
+        print("  Albums en attente : {}".format(len(attentes)))
+        for n in attentes:
+            print("    … {}  (dans la file de Musique, pas encore importé)".format(n))
     print("  Albums en échec : {}".format(len(echecs)))
     for n, raison in echecs:
         print("    ✗ {}  ({})".format(n, raison.splitlines()[0][:120]))
@@ -634,7 +971,7 @@ def main():
     if extras_envoyes and attendre:
         print("\n  Note : Musique n'importe pas les fichiers en plus (images, "
               "PDF...).\n  Il les range dans le sous-dossier « Not Added ».")
-    return 1 if echecs else 0
+    return 1 if echecs or attentes else 0
 
 
 if __name__ == "__main__":

@@ -13,7 +13,12 @@ final class Moteur: ObservableObject {
     enum Etat { case attente, enCours }
 
     /// Résultat du dernier lancement, affiché en badge sur l'écran de départ.
-    struct Resultat: Equatable { let ok: Bool; let message: String; let id = UUID() }
+    struct Resultat: Equatable {
+        let ok: Bool
+        let message: String
+        var details = false   // quelque chose à lire : le badge reste, avec « Voir les détails »
+        let id = UUID()
+    }
 
     @Published var etat: Etat = .attente
     @Published var journal = ""
@@ -25,10 +30,15 @@ final class Moteur: ObservableObject {
     @Published var reussis = 0
     @Published var echecs = 0
     @Published var ignores = 0
+    @Published var attentes = 0
+    /// Albums en échec ou en attente (avec la raison) et titres ignorés, tirés du résumé.
+    @Published var lignesAlbums: [String] = []
+    @Published var lignesIgnores: [String] = []
     @Published var dossier: URL?
 
     private var process: Process?
-    private var reste = ""   // bout de ligne pas encore terminé
+    private var reste = Data()   // bout de ligne pas encore terminé
+    private var dansResume = false
 
     /// Avancement global de 0 à 1 : albums finis + part de l'album en cours.
     var avancement: Double {
@@ -39,23 +49,24 @@ final class Moteur: ObservableObject {
         return min(1, (Double(max(a - 1, 0)) + partAlbum) / Double(totalA))
     }
 
-    func lancer(_ url: URL) {
-        guard etat != .enCours else { return }
+    func lancer(_ urls: [URL]) {
+        guard etat != .enCours, !urls.isEmpty else { return }
         guard let script = Bundle.main.path(forResource: "flac_to_apple", ofType: "py") else {
             resultat = Resultat(ok: false, message: "Script introuvable dans l'app.")
             return
         }
-        dossier = url
-        journal = ""; reste = ""
+        dossier = urls.first
+        journal = ""; reste = Data()
         albumEnCours = ""; titreEnCours = ""
         progressionAlbums = (0, 0); progressionTitres = (0, 0)
         resultat = nil
-        reussis = 0; echecs = 0; ignores = 0
+        reussis = 0; echecs = 0; ignores = 0; attentes = 0
+        lignesAlbums = []; lignesIgnores = []; dansResume = false
         etat = .enCours
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        p.arguments = ["-u", script, url.path]
+        p.arguments = ["-u", script] + urls.map(\.path)
 
         // Une app lancée depuis le Finder n'a pas le PATH du terminal :
         // on ajoute les emplacements habituels de ffmpeg.
@@ -71,8 +82,8 @@ final class Moteur: ObservableObject {
         p.standardError = pipe
         pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
             let data = h.availableData
-            guard !data.isEmpty, let texte = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor in self?.recevoir(texte) }
+            guard !data.isEmpty else { return }
+            Task { @MainActor in self?.recevoir(data) }
         }
         p.terminationHandler = { [weak self] _ in
             // Pas de readDataToEndOfFile ici : il attend que plus personne ne tienne le tube
@@ -109,15 +120,18 @@ final class Moteur: ObservableObject {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(delai * 1_000_000_000))
             (p?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
-            recevoir("\n")
+            recevoir(Data("\n".utf8))
             // Le code de sortie fait foi : 0 = tout est passé, 130 = arrêté, sinon échec.
             let code = (p?.isRunning == false) ? p?.terminationStatus : nil
-            let ok = (code == 0 || code == nil) && echecs == 0 && reussis > 0
-            let message: String
+            let ok = (code == 0 || code == nil) && echecs == 0 && attentes == 0 && reussis > 0
+            var message: String
             if code == 130 {
                 message = "Conversion arrêtée"
             } else if ok {
                 message = reussis > 1 ? "\(reussis) albums ajoutés à Musique" : "C'est ajouté à Musique"
+            } else if attentes > 0 && echecs == 0 {
+                message = attentes > 1 ? "\(attentes) albums en attente d'import dans Musique"
+                                       : "1 album en attente d'import dans Musique"
             } else if reussis == 0 && echecs == 0 && code != 0 && code != nil && code != 1 {
                 message = "La conversion a échoué"
             } else if reussis == 0 && echecs == 0 {
@@ -125,12 +139,15 @@ final class Moteur: ObservableObject {
             } else {
                 message = echecs > 1 ? "\(echecs) albums en échec" : "1 album en échec"
             }
-            let r = Resultat(ok: ok, message: message)
+            if ignores > 0 { message += ignores > 1 ? " · \(ignores) titres ignorés" : " · 1 titre ignoré" }
+            let r = Resultat(ok: ok, message: message, details: code != 130 && (!ok || ignores > 0))
             withAnimation(.spring(response: 0.45, dampingFraction: 0.8)) {
                 resultat = r
                 etat = .attente
             }
             // Le badge disparaît au bout de 5 s (sauf si un autre album a été lancé entre-temps).
+            // S'il y a des détails à lire, il reste jusqu'au prochain lancement.
+            if r.details { return }
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             if resultat == r {
                 withAnimation(.easeInOut(duration: 0.4)) { resultat = nil }
@@ -142,11 +159,14 @@ final class Moteur: ObservableObject {
     func arreter() { process?.interrupt() }
 
 
-    private func recevoir(_ texte: String) {
+    /// Décode par lignes entières : une lecture peut s'arrêter au milieu d'un accent.
+    private func recevoir(_ octets: Data) {
+        reste.append(octets)
+        guard let fin = reste.lastIndex(of: UInt8(ascii: "\n")) else { return }
+        let texte = String(decoding: reste[...fin], as: UTF8.self)
+        reste = Data(reste[reste.index(after: fin)...])
         journal += texte
-        let morceaux = (reste + texte).components(separatedBy: "\n")
-        reste = morceaux.last ?? ""
-        for ligne in morceaux.dropLast() { analyser(ligne) }
+        for ligne in texte.components(separatedBy: "\n").dropLast() { analyser(ligne) }
     }
 
     /// Repère album, titre et résumé dans la sortie du script.
@@ -169,10 +189,17 @@ final class Moteur: ObservableObject {
             titreEnCours = "Import dans Musique…"
         } else if let n = nombre(ligne, apres: "Albums réussis") {
             reussis = n
+            dansResume = true
+        } else if let n = nombre(ligne, apres: "Albums en attente") {
+            attentes = n
         } else if let n = nombre(ligne, apres: "Albums en échec") {
             echecs = n
         } else if let n = nombre(ligne, apres: "Titres ignorés") {
             ignores = n
+        } else if dansResume, ligne.hasPrefix("✗ ") || ligne.hasPrefix("… ") {
+            lignesAlbums.append(String(ligne.dropFirst(2)))
+        } else if dansResume, ligne.hasPrefix("– ") {
+            lignesIgnores.append(String(ligne.dropFirst(2)))
         }
     }
 
@@ -187,6 +214,7 @@ final class Moteur: ObservableObject {
 struct ContentView: View {
     @EnvironmentObject var moteur: Moteur
     @State private var survol = false
+    @State private var voirDetails = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -227,10 +255,24 @@ struct ContentView: View {
             }
             .animation(.easeOut(duration: 0.15), value: survol)
             .onDrop(of: [.fileURL], isTargeted: $survol) { fournisseurs in
-                guard let f = fournisseurs.first else { return false }
-                _ = f.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url else { return }
-                    Task { @MainActor in moteur.lancer(dossierDe(url)) }
+                let elements = fournisseurs.filter { $0.canLoadObject(ofClass: URL.self) }
+                guard !elements.isEmpty else { return false }
+                // Le chargement doit démarrer ici, avant de rendre la main au système.
+                // Tous les dossiers déposés partent ensuite ensemble, dans un seul lancement.
+                let groupe = DispatchGroup()
+                var dossiers = [URL?](repeating: nil, count: elements.count)
+                for (i, element) in elements.enumerated() {
+                    groupe.enter()
+                    _ = element.loadObject(ofClass: URL.self) { url, _ in
+                        DispatchQueue.main.async {
+                            dossiers[i] = url
+                            groupe.leave()
+                        }
+                    }
+                }
+                groupe.notify(queue: .main) {
+                    let prets = dossiers.compactMap { $0 }
+                    Task { @MainActor in moteur.lancer(prets) }
                 }
                 return true
             }
@@ -240,10 +282,17 @@ struct ContentView: View {
                 .keyboardShortcut("o")
 
             if let r = moteur.resultat {
-                BadgeResultat(resultat: r)
-                    .transition(.scale(scale: 0.85).combined(with: .opacity))
+                VStack(spacing: 10) {
+                    BadgeResultat(resultat: r)
+                    if r.details {
+                        Button("Voir les détails") { voirDetails = true }
+                            .buttonStyle(.link)
+                    }
+                }
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
             }
         }
+        .sheet(isPresented: $voirDetails) { vueDetails }
     }
 
     private var vueProgression: some View {
@@ -265,6 +314,36 @@ struct ContentView: View {
                 Button("Arrêter", role: .cancel) { moteur.arreter() }
             }
         }
+    }
+
+    /// Ce qui n'est pas passé, avec la raison, puis le journal complet.
+    private var vueDetails: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(moteur.resultat?.message ?? "Détails")
+                .font(.system(size: 17, weight: .semibold))
+            if !moteur.lignesAlbums.isEmpty || !moteur.lignesIgnores.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(moteur.lignesAlbums.enumerated()), id: \.offset) { Text($1) }
+                        if !moteur.lignesIgnores.isEmpty {
+                            Text("Titres ignorés (format non pris en charge)").fontWeight(.semibold)
+                            ForEach(Array(moteur.lignesIgnores.enumerated()), id: \.offset) { Text($1) }
+                        }
+                    }
+                    .font(.callout)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 130)
+            }
+            journalView.frame(maxHeight: .infinity)
+            HStack {
+                Spacer()
+                Button("Fermer") { voirDetails = false }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 440, height: 400)
     }
 
     private var journalView: some View {
@@ -289,7 +368,7 @@ struct ContentView: View {
         panel.allowsMultipleSelection = false
         panel.prompt = "Convertir"
         panel.message = "Choisissez un dossier d'album (ou un dossier d'albums)"
-        if panel.runModal() == .OK, let url = panel.url { moteur.lancer(url) }
+        if panel.runModal() == .OK, let url = panel.url { moteur.lancer([url]) }
     }
 }
 
@@ -321,20 +400,12 @@ struct BadgeResultat: View {
     }
 }
 
-/// Si on dépose un fichier, on prend le dossier qui le contient.
-func dossierDe(_ url: URL) -> URL {
-    var estDossier: ObjCBool = false
-    FileManager.default.fileExists(atPath: url.path, isDirectory: &estDossier)
-    return estDossier.boolValue ? url : url.deletingLastPathComponent()
-}
-
 // MARK: - App (accepte aussi un dossier déposé sur l'icône du Dock)
 
 final class Delegue: NSObject, NSApplicationDelegate {
     var moteur: Moteur?
     func application(_ app: NSApplication, open urls: [URL]) {
-        guard let url = urls.first else { return }
-        Task { @MainActor in self.moteur?.lancer(dossierDe(url)) }
+        Task { @MainActor in self.moteur?.lancer(urls) }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
 }

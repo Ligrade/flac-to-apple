@@ -11,8 +11,8 @@ trap 'rm -rf "$TMP"' EXIT
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-# 1. Compilation
-swiftc -O -swift-version 5 -parse-as-library "$ICI/FLACtoApple.swift" \
+# 1. Compilation (même version minimale de macOS que LSMinimumSystemVersion plus bas)
+swiftc -O -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos14.0" "$ICI/FLACtoApple.swift" \
     -o "$APP/Contents/MacOS/FLAC to AppleMusic"
 
 # 2. Script Python embarqué (copié à chaque build)
@@ -39,8 +39,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>FLAC to AppleMusic</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.2.1</string>
-  <key>CFBundleVersion</key><string>0.2.1</string>
+  <key>CFBundleShortVersionString</key><string>0.3</string>
+  <key>CFBundleVersion</key><string>0.3</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>CFBundleDocumentTypes</key>
